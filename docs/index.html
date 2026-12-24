@@ -1,0 +1,208 @@
+<!doctype html>
+<html lang="zh-Hant">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>遊戲大廳｜同學作品試玩</title>
+<meta name="description" content="同學用 AI Studio 製作的網頁遊戲集結，點進去就能試玩。">
+<style>
+  :root {
+    --bg: #f4f1ea; --panel: #fffdf8; --ink: #1f1b16; --muted: #6f675c;
+    --line: #e2dccf; --accent: #d9480f; --accent-ink: #fff; --chip: #efe9dc;
+    --shadow: 0 1px 2px rgba(31,27,22,.06), 0 8px 24px rgba(31,27,22,.06);
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --bg: #15130f; --panel: #1f1c17; --ink: #f1ece2; --muted: #a69d8f;
+      --line: #332e26; --accent: #ff7a3d; --accent-ink: #1a1206; --chip: #2a261f;
+      --shadow: 0 1px 2px rgba(0,0,0,.4), 0 8px 24px rgba(0,0,0,.3);
+    }
+  }
+  * { box-sizing: border-box; }
+  [hidden] { display: none !important; }
+  body {
+    margin: 0; background: var(--bg); color: var(--ink);
+    font-family: "Noto Sans TC", "Microsoft JhengHei", "PingFang TC", system-ui, sans-serif;
+    line-height: 1.5;
+  }
+  header { max-width: 1160px; margin: 0 auto; padding: 40px 20px 8px; }
+  h1 { margin: 0; font-size: clamp(28px, 5vw, 44px); letter-spacing: .02em; line-height: 1.15; }
+  .sub { margin: 8px 0 0; color: var(--muted); }
+  .bar {
+    position: sticky; top: 0; z-index: 5; background: var(--bg);
+    border-bottom: 1px solid var(--line);
+  }
+  .bar-in {
+    max-width: 1160px; margin: 0 auto; padding: 12px 20px;
+    display: flex; flex-wrap: wrap; gap: 10px; align-items: center;
+  }
+  input[type=search], select {
+    font: inherit; color: var(--ink); background: var(--panel);
+    border: 1px solid var(--line); border-radius: 10px; padding: 9px 12px; min-height: 42px;
+  }
+  input[type=search] { flex: 1 1 220px; min-width: 0; }
+  input:focus-visible, select:focus-visible, a:focus-visible, button:focus-visible {
+    outline: 3px solid var(--accent); outline-offset: 2px;
+  }
+  .chips { display: flex; flex-wrap: wrap; gap: 6px; }
+  .chip {
+    font: inherit; cursor: pointer; border: 1px solid var(--line); background: var(--panel);
+    color: var(--ink); border-radius: 999px; padding: 7px 14px; min-height: 38px;
+  }
+  .chip[aria-pressed=true] { background: var(--accent); color: var(--accent-ink); border-color: var(--accent); font-weight: 700; }
+  .count { color: var(--muted); font-size: 14px; margin-left: auto; white-space: nowrap; }
+  main { max-width: 1160px; margin: 0 auto; padding: 20px 20px 60px; }
+  .grid { display: grid; gap: 18px; grid-template-columns: repeat(auto-fill, minmax(240px, 1fr)); }
+  .card {
+    display: flex; flex-direction: column; background: var(--panel); color: inherit;
+    text-decoration: none; border: 1px solid var(--line); border-radius: 16px;
+    overflow: hidden; box-shadow: var(--shadow); transition: transform .15s ease, border-color .15s ease;
+  }
+  .card:hover { transform: translateY(-3px); border-color: var(--accent); }
+  .thumb {
+    aspect-ratio: 16 / 9; display: grid; place-items: center; overflow: hidden;
+    color: #fff; font-size: 56px; font-weight: 800; text-shadow: 0 2px 8px rgba(0,0,0,.25);
+  }
+  .thumb img { width: 100%; height: 100%; object-fit: cover; display: block; }
+  .body { padding: 14px 16px 16px; display: flex; flex-direction: column; gap: 6px; flex: 1; }
+  .title { margin: 0; font-size: 18px; line-height: 1.3; overflow-wrap: anywhere; }
+  .meta { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; font-size: 14px; color: var(--muted); }
+  .badge { background: var(--chip); color: var(--ink); border-radius: 6px; padding: 1px 8px; font-size: 13px; }
+  .desc {
+    margin: 0; font-size: 14px; color: var(--muted);
+    display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden;
+  }
+  .no { margin-top: auto; padding-top: 6px; font-size: 12px; color: var(--muted); font-variant-numeric: tabular-nums; }
+  .empty { text-align: center; color: var(--muted); padding: 60px 20px; }
+  @media (prefers-reduced-motion: reduce) { .card { transition: none; } .card:hover { transform: none; } }
+</style>
+</head>
+<body>
+<header>
+  <h1>遊戲大廳</h1>
+  <p class="sub">同學用 AI Studio 做的網頁遊戲，點卡片就能玩。</p>
+</header>
+
+<div class="bar">
+  <div class="bar-in">
+    <input type="search" id="q" placeholder="搜尋遊戲名稱或作者" aria-label="搜尋遊戲名稱或作者">
+    <div class="chips" id="classes" role="group" aria-label="依班級篩選"></div>
+    <select id="sort" aria-label="排序方式">
+      <option value="id">依編號</option>
+      <option value="new">最新上架</option>
+      <option value="title">依名稱</option>
+      <option value="random">隨機</option>
+    </select>
+    <span class="count" id="count" aria-live="polite"></span>
+  </div>
+</div>
+
+<main>
+  <div class="grid" id="grid"></div>
+  <p class="empty" id="empty" hidden></p>
+</main>
+
+<script src="games.js"></script>
+<script>
+(function () {
+  'use strict';
+  var data = window.ARCADE_DATA || { games: [] };
+  var games = data.games || [];
+  var state = { q: '', cls: '', sort: 'id' };
+  var randomKey = {};
+  games.forEach(function (g) { randomKey[g.id] = Math.random(); });
+
+  var grid = document.getElementById('grid');
+  var empty = document.getElementById('empty');
+  var count = document.getElementById('count');
+
+  // 沒有縮圖的作品，用編號算出固定的底色
+  function hueOf(id) {
+    var h = 0;
+    for (var i = 0; i < id.length; i++) h = (h * 31 + id.charCodeAt(i)) % 360;
+    return (h * 47) % 360;
+  }
+
+  function el(tag, cls, text) {
+    var e = document.createElement(tag);
+    if (cls) e.className = cls;
+    if (text != null) e.textContent = text;
+    return e;
+  }
+
+  function card(g) {
+    var a = el('a', 'card');
+    a.href = 'play.html?id=' + encodeURIComponent(g.id);
+
+    var th = el('div', 'thumb');
+    if (g.thumb) {
+      var img = document.createElement('img');
+      img.src = g.thumb; img.alt = ''; img.loading = 'lazy'; img.decoding = 'async';
+      th.appendChild(img);
+    } else {
+      var hue = hueOf(g.id);
+      th.style.background = 'linear-gradient(135deg, hsl(' + hue + ' 65% 48%), hsl(' + ((hue + 40) % 360) + ' 70% 38%))';
+      th.textContent = Array.from(g.title || '?')[0];
+      th.setAttribute('aria-hidden', 'true');
+    }
+    a.appendChild(th);
+
+    var body = el('div', 'body');
+    body.appendChild(el('h2', 'title', g.title));
+    var meta = el('div', 'meta');
+    if (g.cls) meta.appendChild(el('span', 'badge', g.cls));
+    if (g.author) meta.appendChild(el('span', '', g.author));
+    body.appendChild(meta);
+    if (g.desc) body.appendChild(el('p', 'desc', g.desc));
+    body.appendChild(el('div', 'no', 'No. ' + g.id));
+    a.appendChild(body);
+    return a;
+  }
+
+  function render() {
+    var q = state.q.trim().toLowerCase();
+    var list = games.filter(function (g) {
+      if (state.cls && g.cls !== state.cls) return false;
+      if (!q) return true;
+      return ((g.title || '') + ' ' + (g.author || '') + ' ' + (g.desc || '') + ' ' + g.id).toLowerCase().indexOf(q) >= 0;
+    });
+    list.sort(function (a, b) {
+      if (state.sort === 'new') return (b.added || '').localeCompare(a.added || '') || b.id.localeCompare(a.id);
+      if (state.sort === 'title') return (a.title || '').localeCompare(b.title || '', 'zh-Hant');
+      if (state.sort === 'random') return randomKey[a.id] - randomKey[b.id];
+      return a.id.localeCompare(b.id);
+    });
+
+    grid.textContent = '';
+    list.forEach(function (g) { grid.appendChild(card(g)); });
+    count.textContent = list.length === games.length ? '共 ' + games.length + ' 個作品' : list.length + ' / ' + games.length + ' 個作品';
+    empty.hidden = list.length > 0;
+    if (!list.length) empty.textContent = games.length ? '找不到符合的作品，換個關鍵字試試。' : '目前還沒有作品上架。';
+  }
+
+  // 班級篩選鈕
+  var box = document.getElementById('classes');
+  var classes = [];
+  games.forEach(function (g) { if (g.cls && classes.indexOf(g.cls) < 0) classes.push(g.cls); });
+  classes.sort(function (a, b) { return a.localeCompare(b, 'zh-Hant'); });
+  if (classes.length > 1) {
+    [''].concat(classes).forEach(function (c) {
+      var b = el('button', 'chip', c || '全部');
+      b.type = 'button';
+      b.setAttribute('aria-pressed', c === '' ? 'true' : 'false');
+      b.addEventListener('click', function () {
+        state.cls = c;
+        Array.prototype.forEach.call(box.children, function (x) { x.setAttribute('aria-pressed', x === b ? 'true' : 'false'); });
+        render();
+      });
+      box.appendChild(b);
+    });
+  }
+
+  document.getElementById('q').addEventListener('input', function (e) { state.q = e.target.value; render(); });
+  document.getElementById('sort').addEventListener('change', function (e) { state.sort = e.target.value; render(); });
+  render();
+})();
+</script>
+</body>
+</html>

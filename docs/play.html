@@ -1,0 +1,91 @@
+<!doctype html>
+<html lang="zh-Hant">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>試玩｜遊戲大廳</title>
+<style>
+  :root { --bar: #1f1b16; --ink: #f1ece2; --muted: #b3aa9b; --line: #3a342b; --accent: #ff7a3d; }
+  * { box-sizing: border-box; }
+  [hidden] { display: none !important; }
+  html, body { height: 100%; }
+  body {
+    margin: 0; display: flex; flex-direction: column; background: #000; color: var(--ink);
+    font-family: "Noto Sans TC", "Microsoft JhengHei", "PingFang TC", system-ui, sans-serif;
+  }
+  .bar {
+    display: flex; align-items: center; gap: 10px; padding: 8px 12px;
+    background: var(--bar); border-bottom: 1px solid var(--line); flex: none;
+  }
+  .info { flex: 1; min-width: 0; }
+  .title { margin: 0; font-size: 16px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .by { font-size: 13px; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .btn {
+    font: inherit; font-size: 14px; color: var(--ink); background: transparent; cursor: pointer;
+    border: 1px solid var(--line); border-radius: 8px; padding: 7px 12px; min-height: 38px;
+    text-decoration: none; white-space: nowrap; display: inline-flex; align-items: center;
+  }
+  .btn:hover { border-color: var(--accent); }
+  .btn:focus-visible { outline: 3px solid var(--accent); outline-offset: 2px; }
+  .btn.back { background: var(--accent); border-color: var(--accent); color: #1a1206; font-weight: 700; }
+  iframe { flex: 1; width: 100%; border: 0; background: #fff; min-height: 0; }
+  .msg { flex: 1; display: grid; place-items: center; text-align: center; padding: 24px; color: var(--muted); }
+  .msg a { color: var(--accent); }
+  @media (max-width: 560px) { .opt { display: none; } }
+</style>
+</head>
+<body>
+<div class="bar">
+  <a class="btn back" href="index.html">← 大廳</a>
+  <div class="info">
+    <h1 class="title" id="title">載入中…</h1>
+    <div class="by" id="by"></div>
+  </div>
+  <button class="btn" id="restart" type="button">重新開始</button>
+  <button class="btn opt" id="full" type="button">全螢幕</button>
+  <a class="btn opt" id="open" target="_blank" rel="noopener">另開分頁</a>
+</div>
+<div class="msg" id="msg" hidden></div>
+
+<script src="games.js"></script>
+<script>
+(function () {
+  'use strict';
+  var games = (window.ARCADE_DATA && window.ARCADE_DATA.games) || [];
+  var id = new URLSearchParams(location.search).get('id');
+  var game = null;
+  for (var i = 0; i < games.length; i++) if (games[i].id === id) game = games[i];
+
+  var msg = document.getElementById('msg');
+  if (!game) {
+    document.getElementById('title').textContent = '找不到這個作品';
+    msg.hidden = false;
+    msg.innerHTML = '<p>這個作品可能已經下架。<br><a href="index.html">回到大廳</a></p>';
+    ['restart', 'full', 'open'].forEach(function (k) { document.getElementById(k).hidden = true; });
+    return;
+  }
+
+  document.title = game.title + '｜遊戲大廳';
+  document.getElementById('title').textContent = game.title;
+  document.getElementById('by').textContent = [game.cls, game.author].filter(Boolean).join('　');
+  document.getElementById('open').href = game.file;
+
+  var frame = document.createElement('iframe');
+  frame.title = game.title;
+  frame.setAttribute('allow', 'fullscreen; autoplay; gamepad');
+  frame.src = game.file;
+  // 鍵盤操作的遊戲要先讓遊戲畫面取得焦點，按鍵才收得到
+  frame.addEventListener('load', function () { try { frame.focus(); } catch (e) {} });
+  document.body.appendChild(frame);
+
+  document.getElementById('restart').addEventListener('click', function () {
+    frame.src = game.file;
+  });
+  document.getElementById('full').addEventListener('click', function () {
+    var f = frame.requestFullscreen || frame.webkitRequestFullscreen;
+    if (f) f.call(frame);
+  });
+})();
+</script>
+</body>
+</html>
