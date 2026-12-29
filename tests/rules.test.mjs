@@ -13,14 +13,30 @@ const bytes = (n) => firebase.firestore.Blob.fromUint8Array(new Uint8Array(n));
 const GOOGLE = (email) => ({ email, email_verified: true, firebase: { sign_in_provider: 'google.com' } });
 const ANON = { firebase: { sign_in_provider: 'anonymous' } };
 
+const PROJECT = 'demo-gamelevelup';
+const RULES = readFileSync(new URL('../firestore.rules', import.meta.url), 'utf8');
+// 認領平常是關著的（firestore.rules 的 claimOpen）。全新建置時要暫時打開，
+// 所以另外準備一份「打開」的規則，只在測認領本身的時候換上去，測完換回來
+const CLAIM_CLOSED = /function claimOpen\(\) \{\s*return false;\s*\}/;
+const OPEN_RULES = RULES.replace(CLAIM_CLOSED, 'function claimOpen() { return true; }');
+
+async function loadRules(text) {
+  const r = await fetch('http://' + process.env.FIRESTORE_EMULATOR_HOST + '/emulator/v1/projects/' + PROJECT + ':securityRules', {
+    method: 'PUT',
+    body: JSON.stringify({ rules: { files: [{ name: 'firestore.rules', content: text }] } }),
+  });
+  if (!r.ok) throw new Error('換規則失敗：' + r.status + ' ' + (await r.text()));
+}
+async function withClaimOpen(fn) {
+  await loadRules(OPEN_RULES);
+  try { await fn(); } finally { await loadRules(RULES); }
+}
+
 let env;
 let owner, coTeacher, staff, gmail, visitor;
 
 before(async () => {
-  env = await initializeTestEnvironment({
-    projectId: 'demo-gamelevelup',
-    firestore: { rules: readFileSync(new URL('../firestore.rules', import.meta.url), 'utf8') },
-  });
+  env = await initializeTestEnvironment({ projectId: PROJECT, firestore: { rules: RULES } });
 });
 after(async () => { await env.cleanup(); });
 
@@ -119,15 +135,42 @@ test('訪客：其他資料一律讀不到', async () => {
 
 // ═════════════ 老師身分 ═════════════
 
-test('認領：還沒有人認領時，學校 Google 帳號可以認領自己', async () => {
+test('認領：這份規則裡是關著的；就算認領者文件不見了，也沒有人能從網頁認領', async () => {
+  assert.match(RULES, CLAIM_CLOSED, 'firestore.rules 的 claimOpen 必須是 return false（認領完要關回來）');
+  assert.notEqual(OPEN_RULES, RULES);
   await env.withSecurityRulesDisabled((ctx) => ctx.firestore().doc('config/owner').delete());
-  await assertFails(gmail.doc('config/owner').set({ uid: 'G1', at: now() }));               // 不是學校帳號
-  await assertFails(anon('A1').doc('config/owner').set({ uid: 'A1', at: now() }));          // 匿名登入
+  await assertFails(staff.doc('config/owner').set({ uid: 'T3', at: now() }));               // 格式完全正確的學校帳號
+  await assertFails(owner.doc('config/owner').set({ uid: 'T1', at: now() }));               // 原本的認領者也一樣
+  await assertFails(coTeacher.doc('config/owner').set({ uid: 'T2', at: now() }));
+  await assertFails(gmail.doc('config/owner').set({ uid: 'G1', at: now() }));
+  await assertFails(anon('A1').doc('config/owner').set({ uid: 'A1', at: now() }));
   await assertFails(visitor.doc('config/owner').set({ uid: 'x', at: now() }));
-  await assertFails(staff.doc('config/owner').set({ uid: 'T1', at: now() }));               // 幫別人認領
-  await assertFails(staff.doc('config/owner').set({ uid: 'T3', at: now(), role: 'x' }));    // 多塞欄位
-  await assertSucceeds(staff.doc('config/owner').set({ uid: 'T3', at: now() }));
-  await assertSucceeds(staff.doc('config/site').update({ sort: 'title' }));                  // 認領後就是老師
+  // 沒有認領者時，名單上的老師仍然能管理，但沒有人是認領者（不能動老師名單）
+  await assertSucceeds(coTeacher.doc('config/site').update({ sort: 'title' }));
+  await assertFails(coTeacher.doc('teachers/T9').set({ at: now() }));
+  await assertFails(owner.doc('config/site').update({ sort: 'title' }));
+});
+
+test('認領（全新建置時暫時打開）：還沒有人認領時，學校 Google 帳號可以認領自己', async () => {
+  await env.withSecurityRulesDisabled((ctx) => ctx.firestore().doc('config/owner').delete());
+  await withClaimOpen(async () => {
+    await assertFails(gmail.doc('config/owner').set({ uid: 'G1', at: now() }));             // 不是學校帳號
+    await assertFails(anon('A1').doc('config/owner').set({ uid: 'A1', at: now() }));        // 匿名登入
+    await assertFails(visitor.doc('config/owner').set({ uid: 'x', at: now() }));
+    await assertFails(staff.doc('config/owner').set({ uid: 'T1', at: now() }));             // 幫別人認領
+    await assertFails(staff.doc('config/owner').set({ uid: 'T3', at: now(), role: 'x' }));  // 多塞欄位
+    await assertFails(staff.doc('config/owner').set({ uid: 'T3' }));                        // 少了時間
+    await assertFails(staff.doc('config/owner').set({ at: now() }));                        // 少了是誰
+    await assertFails(staff.doc('config/owner').set({ uid: 'T3', at: new Date(2020, 0, 1) }));
+    await assertSucceeds(staff.doc('config/owner').set({ uid: 'T3', at: now() }));
+    await assertSucceeds(staff.doc('config/site').update({ sort: 'title' }));                // 認領後就是老師
+    // 開著的期間，已經有人認領就不能再搶
+    await assertFails(coTeacher.doc('config/owner').set({ uid: 'T2', at: now() }));
+    await assertFails(staff.doc('config/owner').delete());
+  });
+  // 關回來之後，剛才認領的人照樣是老師
+  await assertSucceeds(staff.doc('config/site').update({ sort: 'random' }));
+  await assertFails(owner.doc('config/site').update({ sort: 'title' }));                     // T1 不再是認領者
 });
 
 test('認領：已經有人認領後，誰都不能再改或刪', async () => {

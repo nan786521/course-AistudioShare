@@ -106,3 +106,19 @@ firebase deploy --only hosting,firestore --project tncvs-gamelevelup
 ```
 
 登入方式（Google、匿名）的設定檔含管理者信箱，只留在本機，不進版控。
+
+## 全新建置
+
+目前這個站已經有管理者，平常用不到這一段。只有把整套系統搬到一個全新的 Firebase 專案
+（資料庫裡還沒有 `config/owner`）時才需要。
+
+老師頁的「認領」平常是關著的：`firestore.rules` 裡的 `claimOpen()` 回傳 `false`。
+開著的時候，任何學校 Google 帳號都能搶先認領成為管理者，所以只在認領的那幾分鐘打開：
+
+1. 把 `claimOpen()` 改成 `return true;`，部署規則（`firebase deploy --only firestore:rules`）。
+2. 用自己的學校帳號登入老師頁，按「認領」。
+3. 改回 `return false;`，再部署一次。
+
+`tests/rules.test.mjs` 會檢查 `claimOpen()` 是關著的，忘了改回來，測試就會失敗。
+關著的時候，就算 `config/owner` 被人從主控台誤刪，也沒有人能從網頁把管理權拿走；
+要換管理者，直接在主控台把那份文件的 `uid` 改成新管理者的即可。

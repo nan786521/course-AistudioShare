@@ -1104,7 +1104,8 @@
       await check(me);
       A.toast('認領完成');
     } catch (e) {
-      gateError(e && e.code === 'permission-denied' ? A.userError('認領沒有成功：可能已經有人先認領了，請重新整理頁面。') : e);
+      // 認領平常是關著的（firestore.rules 的 claimOpen），只有全新建置時由架設的人暫時打開
+      gateError(e && e.code === 'permission-denied' ? A.userError('認領沒有成功。可能是已經有人先認領了（請重新整理頁面），或是這個系統的認領功能是關著的：認領只在全新建置時開放，要由架設的人依 README「全新建置」的步驟暫時打開。') : e);
     }
   });
 

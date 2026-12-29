@@ -68,9 +68,22 @@ service cloud.firestore {
     }
 
     // 認領者：系統剛建好時，第一個用學校 Google 帳號按下「認領」的人。之後不能從網頁改
+    //
+    // 認領平常是關著的，只有全新建置（資料庫裡還沒有 config/owner）時才需要打開：
+    //   1. 把下面的 false 改成 true，部署規則
+    //   2. 用自己的學校帳號登入老師頁，按「認領」
+    //   3. 改回 false，再部署一次
+    // 開著的期間，任何學校 Google 帳號都能搶先認領，所以認領完要馬上關。
+    // 關著的時候，就算這份文件被人從主控台誤刪，也沒有人能從網頁把管理權拿走。
+    // tests/rules.test.mjs 會檢查這裡是關著的：忘了關回來，測試就會失敗。
+    function claimOpen() {
+      return false;
+    }
+
     match /config/owner {
       allow get: if isSchoolGoogle();
-      allow create: if isSchoolGoogle()
+      allow create: if claimOpen()
+        && isSchoolGoogle()
         && request.resource.data.keys().hasOnly(['uid', 'at'])
         && request.resource.data.uid == request.auth.uid
         && request.resource.data.at == request.time;

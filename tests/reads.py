@@ -10,6 +10,7 @@
 # 先啟動模擬器和開了 9333 偵錯埠的 Edge（和 e2e.py 一樣），再執行：python tests/reads.py
 import json, re, sys, urllib.request
 from playwright.sync_api import sync_playwright
+from claim import claim, claim_rules
 
 BASE = 'http://127.0.0.1:8795'
 PROJECT = 'demo-gamelevelup'
@@ -92,6 +93,7 @@ COUNT = """() => {
 with sync_playwright() as pw:
     browser = pw.chromium.connect_over_cdp('http://127.0.0.1:9333')
     http('DELETE', 'http://127.0.0.1:8796/emulator/v1/projects/%s/databases/(default)/documents' % PROJECT)
+    claim_rules(False)
     http('DELETE', 'http://127.0.0.1:8797/emulator/v1/projects/%s/accounts' % PROJECT)
     cT, cS, cS2, cV = [browser.new_context(viewport={'width': 1280, 'height': 900}) for _ in range(4)]
 
@@ -101,8 +103,7 @@ with sync_playwright() as pw:
     t.evaluate("""() => firebase.auth().signInWithCredential(firebase.auth.GoogleAuthProvider.credential(
         JSON.stringify({ sub: 't1', email: 't1@mail.tncvs.tn.edu.tw', email_verified: true }))).then(() => true)""")
     t.wait_for_function("document.getElementById('gateTitle').textContent === '第一次設定'")
-    t.click('#claim')
-    t.wait_for_selector('#app:not([hidden])')
+    claim(t)
 
     t.click('.tab[data-tab=classes]')
     t.fill('#className', CLS)

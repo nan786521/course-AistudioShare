@@ -9,6 +9,7 @@
 # 先啟動模擬器和開了 9333 偵錯埠的 Edge（和 e2e.py 一樣），再執行：python tests/dialogs.py
 import json, sys, time, urllib.parse, urllib.request
 from playwright.sync_api import sync_playwright
+from claim import claim, claim_rules
 
 BASE = 'http://127.0.0.1:8795'
 CDP = 'http://127.0.0.1:9333'
@@ -46,6 +47,7 @@ def targets():
 
 # ───────── 第一段：上架測試作品 ─────────
 http('DELETE', 'http://127.0.0.1:8796/emulator/v1/projects/%s/databases/(default)/documents' % PROJECT)
+claim_rules(False)
 http('DELETE', 'http://127.0.0.1:8797/emulator/v1/projects/%s/accounts' % PROJECT)
 ids = []
 with sync_playwright() as pw:
@@ -58,8 +60,7 @@ with sync_playwright() as pw:
     t.evaluate("""() => firebase.auth().signInWithCredential(firebase.auth.GoogleAuthProvider.credential(
         JSON.stringify({ sub: 't1', email: 't1@mail.tncvs.tn.edu.tw', email_verified: true }))).then(() => true)""")
     t.wait_for_function("document.getElementById('gateTitle').textContent === '第一次設定'")
-    t.click('#claim')
-    t.wait_for_selector('#app:not([hidden])')
+    claim(t)
     t.click('.tab[data-tab=games]')
     for title, html, _ in GAMES:
         t.click('#directAdd')

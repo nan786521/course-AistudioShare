@@ -8,6 +8,7 @@
 #   python tests/e2e.py [一個真實的大型遊戲檔路徑，可省略]
 import json, os, re, sys, urllib.request
 from playwright.sync_api import sync_playwright
+from claim import claim, claim_rules
 
 BASE = 'http://127.0.0.1:8795'
 PROJECT = 'demo-gamelevelup'
@@ -166,6 +167,7 @@ def lobby(page, n):
 
 
 http('DELETE', 'http://127.0.0.1:8796/emulator/v1/projects/%s/databases/(default)/documents' % PROJECT)
+claim_rules(False)     # 上一次如果中途停掉，確保規則是正式站的那一份（認領關閉）
 http('DELETE', 'http://127.0.0.1:8797/emulator/v1/projects/%s/accounts' % PROJECT)
 
 with sync_playwright() as pw:
@@ -193,9 +195,14 @@ with sync_playwright() as pw:
     t.wait_for_function("document.getElementById('gateTitle').textContent === '老師登入'")
     google(t, 't1', 't1@mail.tncvs.tn.edu.tw')
     t.wait_for_function("document.getElementById('gateTitle').textContent === '第一次設定'")
-    check('老師頁：還沒有管理者時可以認領', t.is_visible('#claim'))
+    check('老師頁：還沒有管理者時出現認領按鈕', t.is_visible('#claim'))
+    # 正式站的規則裡認領是關著的：按了會被拒絕，而且要說得出原因
     t.click('#claim')
-    t.wait_for_selector('#app:not([hidden])')
+    t.wait_for_selector('#gateErr:not([hidden])')
+    check('認領關著時按認領會被拒絕，並說明認領功能是關著的', '認領功能是關著的' in t.inner_text('#gateErr') and not shown(t, '#app'), t.inner_text('#gateErr'))
+    check('認領被拒絕後沒有留下認領者，公開清單也沒有被建立', fs_get(t, 'config/owner')['exists'] is False and fs_get(v, 'config/site')['exists'] is False)
+    # 全新建置時架設的人會暫時把認領打開：這裡只在按認領的那一步打開，之後都是關著的
+    claim(t)
     check('老師頁：認領後進入管理畫面', 't1@mail.tncvs.tn.edu.tw' in t.inner_text('#whoText'))
     site = fs_get(v, 'config/site')
     check('認領後公開清單已建立', site['ok'] and site['exists'] and '"games":[]' in site['json'], site)

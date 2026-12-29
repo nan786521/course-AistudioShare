@@ -12,3 +12,5 @@ start.cmd
 node_modules/
 # 只在開啟登入方式時用一次的設定，內含聯絡信箱，不上傳
 firebase.auth.local.json
+# Python 執行測試時產生的快取
+__pycache__/
