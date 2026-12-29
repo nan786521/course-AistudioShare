@@ -33,19 +33,23 @@
       .replace(/&quot;/g, '"').replace(/&#39;/g, "'").replace(/&nbsp;/g, ' ');
   }
 
+  // 名稱和簡介只在檔案開頭找，而且每一段都有長度上限。
+  // 不設上限的話，故意做出來的檔案（幾十萬個沒有結尾的 <title）會讓比對跑上好幾分鐘，把選檔案的那一頁卡死。
+  var HEAD_SCAN = 262144;
+
   /** 從 <title> 取遊戲名稱當預設值 */
   function extractTitle(html) {
-    var m = /<title[^>]*>([\s\S]*?)<\/title>/i.exec(html);
+    var m = /<title[^>]{0,200}>([\s\S]{0,400}?)<\/title>/i.exec(html.slice(0, HEAD_SCAN));
     if (!m) return '';
     return decodeEntities(m[1]).replace(/\s+/g, ' ').trim();
   }
 
   /** 從 meta description 取簡介當預設值 */
   function extractDescription(html) {
-    var m = /<meta[^>]+name=["']description["'][^>]*>/i.exec(html);
+    var m = /<meta\s[^>]{0,300}?name=["']description["'][^>]{0,1000}>/i.exec(html.slice(0, HEAD_SCAN));
     if (!m) return '';
-    var c = /content=["']([^"']*)["']/i.exec(m[0]);
-    return c ? decodeEntities(c[1]).trim() : '';
+    var c = /content=["']([^"']{0,1000})["']/i.exec(m[0]);
+    return c ? decodeEntities(c[1]).replace(/\s+/g, ' ').trim() : '';
   }
 
   /** 把檔案位元組轉成文字。絕大多數是 UTF-8；不是的話當成 Big5 再試一次，避免舊檔案變亂碼 */
@@ -69,7 +73,10 @@
   var HOST_IGNORE = /^(www\.w3\.org|react\.dev|reactjs\.org|tailwindcss\.com|github\.com|fb\.me|mui\.com|developer\.mozilla\.org)$/;
   var HOST_OK = /^(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,24}$/;
 
-  // 常見的程式庫與字型來源：只會把檔案送回來，沒辦法拿來收資料，所以不用老師逐一確認
+  // 常見的程式庫與字型來源。這些網站只會把檔案送回來，作品沒辦法拿它們來收資料，所以不用老師逐一確認。
+  // 要注意的是：其中幾個（cdn.jsdelivr.net、unpkg.com、esm.sh、cdn.skypack.dev、ga.jspm.io）任何人都能把程式放上去，
+  // 而且放上去的人之後可以換內容。也就是說，作品從這裡載入的程式，核准之後仍然可能變得和審核時不一樣。
+  // 換過的程式一樣關在隔離區裡、一樣只能連到審核時列出的網站，能做的事沒有變多；但「畫面上顯示什麼」是可以變的。
   var HOST_KNOWN = ['ajax.googleapis.com', 'aistudiocdn.com', 'cdn.jsdelivr.net', 'cdn.skypack.dev', 'cdn.tailwindcss.com',
     'cdnjs.cloudflare.com', 'code.jquery.com', 'esm.sh', 'fonts.googleapis.com', 'fonts.gstatic.com', 'ga.jspm.io', 'unpkg.com'];
 
@@ -135,6 +142,9 @@
       test: has(/(^|[^\w$.])(?:(?:window|self|globalThis)\s*\.\s*)?(?:top|parent)\s*\.\s*location\s*(?:=(?!=)|\.\s*(?:href\s*=(?!=)|replace\s*\(|assign\s*\())/) },
     { code: 'webrtc', text: '程式用了 WebRTC 連線（RTCPeerConnection）。這是繞過連線限制的管道，這裡不提供。',
       test: has(/\b(?:webkit|moz)?RTCPeerConnection\b|\bRTCDataChannel\b/) },
+    // 只找屬性名稱本身。這個名稱在網頁原始碼裡沒有別的寫法可以代替；連同整個標籤一起比對的話，在標籤裡塞別的東西就比不到了
+    { code: 'shadow', text: '檔案用了「宣告式 shadow DOM」（template 的 shadowrootmode）。放在裡面的東西系統檢查不到，這裡不提供。',
+      test: has(/shadowrootmode\s*=/i) },
     { code: 'miner', text: '檔案裡有挖礦程式的特徵。',
       test: has(/coin-?hive|cryptonight|crypto-?loot|coinimp|webminepool|minero\.cc|jsecoin|deepminer|stratum\+tcp|monerominer/i) },
     { code: 'download', text: '檔案會讓玩家下載可執行檔（.exe、.msi、.bat、.apk 之類）。',
@@ -181,13 +191,18 @@
   var TRIAL_BLOCK = {
     frozen: '試跑時卡住沒有回應：可能有跑不完的迴圈，或一次用掉太多記憶體。',
     navigate: '一開啟就想把畫面換成別的網頁。',
-    frames: '試跑時不斷產生內嵌的網頁。'
+    frames: '試跑時產生了系統拿不掉、或檢查不到的內嵌網頁。',
+    flood: '試跑時不斷送出大量訊息。'
   };
 
   /**
    * 把規則式檢查和試跑的結果合起來，變成可以直接顯示的文字。
    * trial 是試跑的結果（{ flags, net }）；沒試跑就不給。
-   * 回傳 { ok, block, warn, hosts, unknown }；ok 是 false 就不能上架。
+   * 回傳 { ok, block, warn, net, hosts, known, unknown }；ok 是 false 就不能上架。
+   *   warn     其他提醒事項
+   *   net      會連到哪些外部網站的說明（沒有就是空字串）。網站一律全部列出、不省略：
+   *            作品能把資料送到這裡列的任何一個網站，只列前幾個的話，多放幾個常見的網站就能把真正要連的那一個擠到看不見
+   *   unknown  不是常見程式庫來源的網站，老師核准前要逐一看過
    */
   function judge(found, trial) {
     var block = found.block.map(function (b) { return b.text; });
@@ -199,10 +214,14 @@
       }
       if ((trial.flags || []).indexOf('dialogs') >= 0) warn.push('一開啟就連續跳出很多對話框。預覽時請確認不是惡作劇；真的太多時系統會自動停用它的對話框。');
     }
-    if (found.hosts.length) {
-      warn.push('會連到外部網站（' + found.hosts.slice(0, 6).join('、') + (found.hosts.length > 6 ? '…共 ' + found.hosts.length + ' 個' : '') + '），試玩時需要網路。');
+    var net = '';
+    if (found.unknown.length) {
+      net = '會連到 ' + found.unknown.length + ' 個外部網站：' + found.unknown.join('、') + '。老師審核時會逐一確認。' +
+        (found.known.length ? '另外會用到常見的程式庫或字型來源（' + found.known.join('、') + '）。' : '') + '試玩時需要網路。';
+    } else if (found.known.length) {
+      net = '會用到常見的程式庫或字型來源（' + found.known.join('、') + '），試玩時需要網路。';
     }
-    return { ok: block.length === 0, block: block, warn: warn, hosts: found.hosts, unknown: found.unknown };
+    return { ok: block.length === 0, block: block, warn: warn, net: net, hosts: found.hosts, known: found.known, unknown: found.unknown };
   }
 
   // ───────── 作者顯示、遮蔽、排序 ─────────
@@ -450,129 +469,252 @@
 
   /**
    * 這個函式會被轉成文字，放在每個作品的最前面，比作品自己的程式早執行（見 wrapGame）。
-   * 它做四件事：
+   * 它做五件事：
    *   1. 定時向外層報平安（心跳）。作品卡死時心跳會停，外層就知道要把它停掉。
-   *   2. 回報被瀏覽器擋下的連線，以及作品自己產生的內嵌網頁。
-   *   3. 對話框太多時停用，並拿掉 WebRTC（連線白名單管不到的管道）。
-   *   4. 給作品一個記憶體版的 localStorage，內容一有變動就交給外層代為保存，下次開啟再放回來。
+   *   2. 回報被瀏覽器擋下的連線。
+   *   3. 作品自己產生的內嵌網頁一律拿掉（裡面的程式不受這裡管，WebRTC 也會在裡面復活）；
+   *      拿不掉就回報，外層會把整個作品停掉。「預先連線」這類連線白名單管不到的管道也一樣。
+   *   4. 對話框太多時停用，並拿掉 WebRTC（連線白名單管不到的管道）。
+   *   5. 給作品一個記憶體版的 localStorage，內容一有變動就交給外層代為保存，下次開啟再放回來。
    *      （作品在隔離區裡拿不到真正的 localStorage，一碰就出錯。）每個作品只看得到自己的存檔。
+   *
    * 它和作品在同一個隔離區裡，作品有辦法干擾它，所以這裡只負責「偵測、回報、提供替代品」；
    * 擋得住的限制都在瀏覽器層級（隔離區、連線白名單、外層頁面的框架限制）。
+   * 為了不那麼容易被干擾，這裡有三個做法：
+   *   - 會用到的內建功能，趁作品的程式還沒開始跑先各留一份，之後一律用留下來的那一份。
+   *     不然作品可以把內建功能換成自己的版本（例如讓「移除」變成什麼都不做、讓「內嵌網頁的數量」永遠是零）。
+   *     作品沒辦法另外弄到一份乾淨的：它自己產生的內嵌網頁對它來說是別的網站，裡面的東西它碰不到。
+   *   - 和外層之間的訊息只走一條專用通道，打招呼時要帶著外層每次隨機產生的暗號（cfg.key）。
+   *     作品不知道暗號（放暗號的這段程式一開始就把自己從頁面上拿掉了），所以沒辦法假裝成這裡向外層報平安。
+   *   - 被干擾到沒辦法運作時，結果是心跳停掉，外層會把作品停掉，而不是讓它繼續跑。
+   *
    * 注意：這個函式的原始碼會原樣放進網頁，裡面不能出現網頁的程式結束標籤。
    */
   function guardMain(cfg) {
     'use strict';
     var W = window, D = document, up = W.parent;
-    var post = function (m) { try { up.postMessage(m, cfg.origin); } catch (e) {} };
-    var flagged = {}, nFlags = 0;
+
+    // ── 先把要用的內建功能各留一份 ──
+    var apply = Reflect.apply;
+    var use = function (fn, self, args) { return apply(fn, self, args || []); };
+    var getter = function (o, name) {
+      try { var d = o && Object.getOwnPropertyDescriptor(o, name); return (d && d.get) || null; } catch (e) { return null; }
+    };
+    var proto = function (name) { try { return (W[name] && W[name].prototype) || null; } catch (e) { return null; } };
+    var EP = proto('Element'), NLP = proto('NodeList'), FP = proto('DocumentFragment');
+    var nRemove = EP && EP.remove, nGetAttr = EP && EP.getAttribute, nQueryEl = EP && EP.querySelectorAll, nMatches = EP && EP.matches;
+    var nAdded = getter(proto('MutationRecord'), 'addedNodes');
+    var nQueryDoc = D.querySelectorAll, nQueryFrag = FP && FP.querySelectorAll;
+    var nListLen = getter(NLP, 'length'), nItem = NLP && NLP.item;
+    var nNodeType = getter(proto('Node'), 'nodeType');
+    var nFrames = getter(W, 'length');                      // 這個視窗裡有幾個內嵌網頁
+    var nHref = getter(proto('HTMLLinkElement'), 'href');
+    var nNow = Date.now, nExec = RegExp.prototype.exec, nLower = String.prototype.toLowerCase;
+    var nPostUp = up.postMessage;
+
+    // 放暗號的就是這一段程式，先把它從頁面上拿掉，作品才讀不到
+    try { var me = D.currentScript; if (me) use(nRemove || me.remove, me); } catch (e) {}
+
+    // ── 和外層的專用通道 ──
+    // 一般的訊息要等「目前這段程式跑完」才送得出去；對話框一開，程式就停在那裡，
+    // 所以「對話框開了」如果走一般訊息，外層要等對話框關掉才收得到，會把看對話框的時間當成卡死。
+    // 專用通道送出的訊息立刻就到。打招呼之後，所有訊息都只走這條通道。
+    var port = null, nPortPost = null;
+    try {
+      var channel = new MessageChannel();
+      port = channel.port1;
+      nPortPost = port.postMessage;
+      use(nPostUp, up, [{ arcade: 'hello', k: cfg.key }, cfg.origin, [channel.port2]]);
+    } catch (e) { port = null; }
+    var tell = function (m) { try { if (port) use(nPortPost, port, [m]); } catch (e) {} };
+
+    var flagged = Object.create(null), nFlags = 0;
     var flag = function (code, detail) {
       var k = code + ':' + (detail || '');
       if (flagged[k] || nFlags >= 30) return;
       flagged[k] = true;
       nFlags++;
-      post({ arcade: 'flag', code: code, detail: detail || '' });
+      tell({ arcade: 'flag', code: code, detail: detail || '' });
     };
 
-    // 打招呼，同時交給外層一條專用通道。
-    // 一般的訊息要等「目前這段程式跑完」才送得出去；對話框一開，程式就停在那裡，
-    // 所以「對話框開了」如果走一般訊息，外層要等對話框關掉才收得到，會把看對話框的時間當成卡死。
-    // 專用通道送出的訊息立刻就到，心跳和對話框的開關都走這裡。
-    var port = null;
-    try {
-      var channel = new MessageChannel();
-      up.postMessage({ arcade: 'hello' }, cfg.origin, [channel.port2]);
-      port = channel.port1;
-    } catch (e) { post({ arcade: 'hello' }); }
-    var tell = function (m) {
-      try { if (port) port.postMessage(m); else up.postMessage(m, cfg.origin); } catch (e) {}
+    // ── 內嵌的網頁、預先連線 ──
+    var remove = function (node) { try { use(nRemove || node.remove, node); } catch (e) {} };
+    var frameCount = function () { return nFrames ? use(nFrames, W) : W.length; };
+    /** 對 root 底下符合 sel 的每個元素做 fn */
+    var each = function (root, sel, fn) {
+      var t = nNodeType ? use(nNodeType, root) : root.nodeType;
+      var q = t === 9 ? nQueryDoc : t === 11 ? (nQueryFrag || root.querySelectorAll) : (nQueryEl || root.querySelectorAll);
+      var list = use(q, root, [sel]);
+      var n = nListLen ? use(nListLen, list) : list.length;
+      for (var i = 0; i < n; i++) fn(nItem ? use(nItem, list, [i]) : list[i]);
     };
 
-    // 內嵌的網頁一律拿掉：裡面的程式不受這裡管，而且這裡本來就不提供
+    // 內嵌的網頁一律拿掉：裡面的程式不受這裡管，而且這裡本來就不提供。
+    // 拿完還有剩（作品把它藏在這裡找不到的地方），就回報，外層會把整個作品停掉
     var FRAMES = 'iframe,frame,object,embed,fencedframe,portal';
-    var roots = [D];
+    var roots = { root: D, next: null };      // 要找的範圍：文件本身，加上作品建立的每個 shadow root
+    /** node 本身是內嵌網頁就拿掉，不是的話拿掉它底下的 */
     var strip = function (node) {
-      if (!node || node.nodeType !== 1 && node.nodeType !== 9 && node.nodeType !== 11) return;
       try {
-        if (node.nodeType === 1 && node.matches(FRAMES)) { node.remove(); return; }
-        var list = node.querySelectorAll(FRAMES);
-        for (var i = 0; i < list.length; i++) list[i].remove();
+        var t = nNodeType ? use(nNodeType, node) : node.nodeType;
+        if (t !== 1 && t !== 9 && t !== 11) return;
+        if (t === 1 && use(nMatches || node.matches, node, [FRAMES])) { remove(node); return; }
+        each(node, FRAMES, remove);
       } catch (e) {}
     };
+    var sweepFrames = function () {
+      for (var r = roots; r; r = r.next) strip(r.root);
+      if (frameCount()) flag('frames');
+    };
+
+    // 「預先連線」（prerender、preconnect、dns-prefetch）是瀏覽器的加速功能，連線白名單管不到：
+    // 作品可以用它對任何網站送出請求，把資料夾在網址裡帶出去。
+    // 檔案裡明文寫出來的網站已經列給老師看了，可以用；連到沒列出的網站就拿掉並回報
+    var allowed = Object.create(null);
+    try { (cfg.hosts || []).forEach(function (h) { allowed[h] = true; }); } catch (e) {}
+    var HINT = /(?:^|\s)(?:prerender|preconnect|dns-prefetch)(?:\s|$)/, HOST = /^(?:https?|wss?):\/\/([^\/:?#]+)/i;
+    var hostOf = function (url) {
+      var m = use(nExec, HOST, ['' + (url || '')]);
+      return m ? use(nLower, m[1]) : '';
+    };
+    var checkLink = function (link) {
+      var rel = use(nGetAttr || link.getAttribute, link, ['rel']);
+      if (!rel || !use(nExec, HINT, [use(nLower, '' + rel)])) return;
+      var host = hostOf(nHref ? use(nHref, link) : link.href);
+      if (!host || allowed[host]) return;
+      remove(link);
+      flag('leak', host);
+    };
+    var sweepLinks = function () { try { each(D, 'link[rel]', checkLink); } catch (e) {} };
     var sweep = function () {
-      if (!W.length) return;
-      for (var i = 0; i < roots.length; i++) strip(roots[i]);
-      if (W.length) flag('frames');
+      try { sweepFrames(); } catch (e) {}
+      sweepLinks();
     };
     try {
+      var WATCH = { childList: true, subtree: true, attributes: true, attributeFilter: ['rel', 'href'] };
+      // 頁面內容一有變動就檢查新加進來的東西；整份重找一遍比較花時間，留給每秒一次的心跳去做。
+      // 新加進來的沒清乾淨的話（數量不是零），當場整份重找
       var mo = new MutationObserver(function (records) {
-        for (var i = 0; i < records.length; i++) {
-          var added = records[i].addedNodes;
-          for (var j = 0; j < added.length; j++) strip(added[j]);
-        }
-        sweep();
+        try {
+          for (var i = 0; i < records.length; i++) {
+            var added = nAdded ? use(nAdded, records[i]) : records[i].addedNodes;
+            var n = added ? (nListLen ? use(nListLen, added) : added.length) : 0;
+            for (var j = 0; j < n; j++) strip(nItem ? use(nItem, added, [j]) : added[j]);
+          }
+        } catch (e) {}
+        if (frameCount()) sweepFrames();
+        sweepLinks();
       });
-      mo.observe(D, { childList: true, subtree: true });
-      var attach = Element.prototype.attachShadow;
+      var nObserve = mo.observe;
+      use(nObserve, mo, [D, WATCH]);
+      var attach = EP && EP.attachShadow;
       if (attach) {
-        Element.prototype.attachShadow = function () {
-          var root = attach.apply(this, arguments);
-          try { roots.push(root); mo.observe(root, { childList: true, subtree: true }); } catch (e) {}
+        EP.attachShadow = function () {
+          var root = use(attach, this, arguments);
+          try { roots = { root: root, next: roots }; use(nObserve, mo, [root, WATCH]); } catch (e) {}
           return root;
         };
       }
     } catch (e) {}
 
-    // 心跳。有些程式會「把所有計時器清掉」，所以不讓作品清到這一個
+    // 「宣告式」的 shadow root（寫在網頁原始碼裡的 template shadowrootmode）是瀏覽器在讀網頁時直接建立的，
+    // 不會經過上面改過的 attachShadow，而且可以是封閉的：這裡看不到裡面，瀏覽器也不把裡面的內嵌網頁算進數量。
+    // 內嵌的網頁藏在裡面就能執行。檔案原文裡有寫的，規則式檢查會擋下（見 BLOCK_RULES 的 shadow）；
+    // 執行時還有幾個入口會照這種寫法建立 shadow root：setHTMLUnsafe、parseHTMLUnsafe、setHTML、parseHTML、document.write。
+    // 這幾個都先看要處理的內容，裡面有這種寫法就中斷並回報。
+    // （innerHTML、insertAdjacentHTML、DOMParser 不會處理這種寫法，所以不用管。）
+    try {
+      var SHADOW = /shadowrootmode/i;
+      var nSlice = String.prototype.slice;
+      var refuse = function () {
+        flag('frames');
+        throw new Error('這裡不提供宣告式的 shadow DOM');
+      };
+      /** 把 owner[name] 換成「先看第一個參數（要處理的網頁內容）」的版本。內容只轉成文字一次，檢查的和實際處理的是同一份 */
+      var screen = function (owner, name) {
+        var real = owner && owner[name];
+        if (typeof real !== 'function') return;
+        owner[name] = function (html) {
+          var args = [];
+          for (var i = 0; i < arguments.length; i++) args[i] = arguments[i];
+          args[0] = '' + html;
+          if (use(nExec, SHADOW, [args[0]])) refuse();
+          return use(real, this, args);
+        };
+      };
+      var SRP = proto('ShadowRoot'), DocP = proto('Document');
+      screen(EP, 'setHTMLUnsafe'); screen(EP, 'setHTML');
+      screen(SRP, 'setHTMLUnsafe'); screen(SRP, 'setHTML');
+      screen(W.Document, 'parseHTMLUnsafe'); screen(W.Document, 'parseHTML');
+      // document.write 可以分好幾次寫，所以把上一次寫的最後幾個字留著接上去看
+      var written = '';
+      var screenWrite = function (name) {
+        var real = DocP && DocP[name];
+        if (typeof real !== 'function') return;
+        DocP[name] = function () {
+          var text = '';
+          for (var i = 0; i < arguments.length; i++) text += arguments[i];
+          if (use(nExec, SHADOW, [written + text])) refuse();
+          written = use(nSlice, written + text, [-16]);
+          return use(real, this, [text]);
+        };
+      };
+      screenWrite('write'); screenWrite('writeln');
+    } catch (e) {}
+
+    // ── 心跳。有些程式會「把所有計時器清掉」，所以不讓作品清到這一個 ──
     try {
       var clearI = W.clearInterval, clearT = W.clearTimeout;
       var beat = W.setInterval(function () { tell({ arcade: 'beat' }); sweep(); }, cfg.trial ? 500 : 1000);
-      W.clearInterval = function (id) { if (id !== beat) return clearI.call(W, id); };
-      W.clearTimeout = function (id) { if (id !== beat) return clearT.call(W, id); };
+      // 編號先轉成數字再比：不然傳文字的 "5" 進來，比對時不等於 5，交給內建功能時卻會被當成 5
+      W.clearInterval = function (id) { var n = +id; if (n !== beat) return use(clearI, W, [n]); };
+      W.clearTimeout = function (id) { var n = +id; if (n !== beat) return use(clearT, W, [n]); };
     } catch (e) {}
 
-    // 被連線白名單擋下的連線，回報是連去哪裡
+    // ── 被連線白名單擋下的連線，回報是連去哪裡 ──
     try {
       D.addEventListener('securitypolicyviolation', function (e) {
-        var m = /^(?:https?|wss?):\/\/([^\/:?#]+)/i.exec(e.blockedURI || '');
-        if (m) flag('net', m[1].toLowerCase());
+        var host = hostOf(e.blockedURI);
+        if (host) flag('net', host);
       });
     } catch (e) {}
 
-    // WebRTC 不受連線白名單管，直接拿掉
+    // ── WebRTC 不受連線白名單管，瀏覽器也沒有提供關掉它的設定，只能在這裡拿掉 ──
     ['RTCPeerConnection', 'webkitRTCPeerConnection', 'mozRTCPeerConnection', 'RTCDataChannel'].forEach(function (name) {
       try { delete W[name]; } catch (e) {}
       try { Object.defineProperty(W, name, { value: undefined, writable: false, configurable: false }); } catch (e) {}
     });
 
-    // 對話框：短時間內太多就停用，並中斷正在跑的那段程式（不然「一直跳對話框」的迴圈停不下來）。
+    // ── 對話框：短時間內太多就停用，並中斷正在跑的那段程式（不然「一直跳對話框」的迴圈停不下來）──
     // 試跑時沒有人可以按，所以不真的跳出來，直接給一個答案。
     try {
-      var real = { alert: W.alert, confirm: W.confirm, prompt: W.prompt };
-      var LIMIT = cfg.trial ? 12 : 20, SPAN = 30000, opened = [], muted = false;
-      var dialog = function (kind, args) {
-        var now = Date.now();
-        opened.push(now);
-        while (opened.length && now - opened[0] > SPAN) opened.shift();
-        if (muted || opened.length > LIMIT) {
+      var rAlert = W.alert, rConfirm = W.confirm, rPrompt = W.prompt;
+      var LIMIT = cfg.trial ? 12 : 20, SPAN = 30000, muted = false;
+      var times = Object.create(null), head = 0, tail = 0;     // 最近每個對話框是什麼時候開的
+      var dialog = function (kind, real, args) {
+        var now = use(nNow, null);
+        times[tail++] = now;
+        while (head < tail && now - times[head] > SPAN) { delete times[head]; head++; }
+        if (muted || tail - head > LIMIT) {
           if (!muted) { muted = true; flag('dialogs'); }
           throw new Error('這個作品跳出太多對話框，對話框已停用');
         }
         if (cfg.trial) return kind === 'confirm' ? true : kind === 'prompt' ? '1' : undefined;
         tell({ arcade: 'dialog', open: true });
-        try { return real[kind].apply(W, args); } finally { tell({ arcade: 'dialog', open: false }); }
+        try { return use(real, W, args); } finally { tell({ arcade: 'dialog', open: false }); }
       };
-      W.alert = function () { return dialog('alert', arguments); };
-      W.confirm = function () { return dialog('confirm', arguments); };
-      W.prompt = function () { return dialog('prompt', arguments); };
+      W.alert = function () { return dialog('alert', rAlert, arguments); };
+      W.confirm = function () { return dialog('confirm', rConfirm, arguments); };
+      W.prompt = function () { return dialog('prompt', rPrompt, arguments); };
       W.print = function () {};
     } catch (e) {}
 
-    // 存檔。同一段程式裡連續寫好幾次只送一次，但程式一跑完就立刻送，不等計時器，離開頁面前才不會漏掉最後一筆
+    // ── 存檔。同一段程式裡連續寫好幾次只送一次，但程式一跑完就立刻送，不等計時器，離開頁面前才不會漏掉最後一筆 ──
     var data = cfg.saved || {}, queued = false;
     var push = function () {
       if (queued) return;
       queued = true;
-      Promise.resolve().then(function () { queued = false; post({ arcade: 'save', id: cfg.id, data: data }); });
+      Promise.resolve().then(function () { queued = false; tell({ arcade: 'save', id: cfg.id, data: data }); });
     };
     var own = function (s, k) { return Object.prototype.hasOwnProperty.call(s, k); };
     var make = function (store, changed) {
@@ -612,10 +754,22 @@
   /** 放進網頁的文字不能提早結束程式區塊，所以把 < 換掉 */
   function inlineJson(v) { return JSON.stringify(v).replace(/</g, '\\u003c'); }
 
-  /** 守門程式的文字。cfg：{ id 存檔用的編號, saved 之前的存檔, origin 外層頁面的網址, trial 是不是試跑 } */
+  /** 每次開啟作品用的暗號：作品裡的守門程式向外層打招呼時要帶著，外層才認它 */
+  function newKey() {
+    var b = new Uint8Array(16), s = '';
+    crypto.getRandomValues(b);
+    for (var i = 0; i < b.length; i++) s += (b[i] < 16 ? '0' : '') + b[i].toString(16);
+    return s;
+  }
+
+  /**
+   * 守門程式的文字。cfg：{ id 存檔用的編號, saved 之前的存檔, origin 外層頁面的網址, trial 是不是試跑,
+   *                       key 這一次的暗號, hosts 這個作品可以連的網站 }
+   */
   function guardScript(cfg) {
     return '(' + guardMain.toString() + ')(' + inlineJson({
-      id: String(cfg.id == null ? '' : cfg.id), saved: cfg.saved || {}, origin: cfg.origin || '*', trial: !!cfg.trial
+      id: String(cfg.id == null ? '' : cfg.id), saved: cfg.saved || {}, origin: cfg.origin || '*', trial: !!cfg.trial,
+      key: String(cfg.key || ''), hosts: cfg.hosts || []
     }) + ');';
   }
 
@@ -630,7 +784,7 @@
     var hosts = findHosts(html).slice(0, LIMITS.hosts);
     return (doctype ? doctype[1] : '') +
       '<meta http-equiv="Content-Security-Policy" content="' + gamePolicy(hosts) + '">' +
-      '<script>' + guardScript(cfg) + '</script>' + html;
+      '<script>' + guardScript({ id: cfg.id, saved: cfg.saved, origin: cfg.origin, trial: cfg.trial, key: cfg.key, hosts: hosts }) + '</script>' + html;
   }
 
   /** 外層收到遊戲送來的存檔時，檢查格式與大小；合格就回傳要保存的文字，不合格回傳 null */
@@ -684,6 +838,7 @@
     joinChunks: joinChunks,
     tallyVotes: tallyVotes,
     SANDBOX: SANDBOX,
+    newKey: newKey,
     guardScript: guardScript,
     wrapGame: wrapGame,
     acceptSave: acceptSave,

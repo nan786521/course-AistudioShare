@@ -13,31 +13,44 @@
   var START_TICKS = 12;     // 6 秒內連「開始執行」的訊號都沒有：算卡住
   var RUN_TICKS = 13;       // 開始執行後觀察 6.5 秒
   var FROZEN_TICKS = 8;     // 連續 4 秒沒有心跳：算卡住
+  var FLOOD = 3000;         // 試跑期間最多收這麼多則訊息，超過就是故意灌訊息
+  var HOSTNAME = /^[a-z0-9.-]{1,253}$/;
 
   function run(html) {
     return new Promise(function (resolve) {
       var flags = {}, net = {};
       var started = false, beat = false, waited = 0, ticks = 0, missed = 0, done = false;
 
+      // 這一次試跑的暗號：守門程式打招呼時要帶著才認（作品自己不知道暗號，假裝不了）
+      var key = C.newKey();
+      var port = null, got = 0;
       var frame = document.createElement('iframe');
       frame.title = '試跑中的作品';
       frame.setAttribute('sandbox', C.SANDBOX);
-      frame.srcdoc = C.wrapGame(html, { id: 'trial', saved: {}, origin: location.origin, trial: true });
+      frame.srcdoc = C.wrapGame(html, { id: 'trial', saved: {}, origin: location.origin, trial: true, key: key });
 
+      // 守門程式從專用通道送來的訊息（原因見 core.js 的守門程式）
+      function onGuard(d) {
+        if (done || !d) return;
+        if (++got > FLOOD) { flags.flood = true; finish(); return; }
+        if (d.arcade === 'beat') beat = true;
+        else if (d.arcade === 'flag') {
+          // 連去哪裡會顯示在老師的畫面上，所以只收長得像網站名稱的；不然作品可以塞任意的句子進去
+          if ((d.code === 'net' || d.code === 'leak') && typeof d.detail === 'string' && HOSTNAME.test(d.detail)) net[d.detail] = true;
+          else if (d.code === 'dialogs' || d.code === 'frames') flags[d.code] = true;
+        }
+      }
+
+      // 一般的訊息只認帶著暗號的招呼；之後都只從它交出來的專用通道收
       function onMessage(e) {
         if (e.source !== frame.contentWindow || !e.data) return;
         var d = e.data;
-        if (d.arcade === 'hello') {
-          started = true;
-          beat = true;
-          // 心跳走作品交過來的專用通道（原因見 core.js 的守門程式）
-          if (e.ports && e.ports[0]) e.ports[0].onmessage = function (m) { if (m.data && m.data.arcade === 'beat') beat = true; };
-        }
-        else if (d.arcade === 'beat') beat = true;
-        else if (d.arcade === 'flag') {
-          if (d.code === 'net' && typeof d.detail === 'string') net[d.detail.slice(0, 100)] = true;
-          else if (d.code === 'dialogs' || d.code === 'frames') flags[d.code] = true;
-        }
+        if (d.arcade !== 'hello' || d.k !== key || !e.ports || !e.ports[0]) return;
+        started = true;
+        beat = true;
+        if (port) port.onmessage = null;
+        port = e.ports[0];
+        port.onmessage = function (m) { if (this === port) onGuard(m.data); };
       }
 
       // 作品想把自己的畫面換成別的網頁時，瀏覽器會照這一頁的框架限制擋下，並在這裡留下紀錄
@@ -49,6 +62,7 @@
         if (done) return;
         done = true;
         clearInterval(timer);
+        if (port) { port.onmessage = null; try { port.close(); } catch (e) {} }
         window.removeEventListener('message', onMessage);
         document.removeEventListener('securitypolicyviolation', onViolation);
         frame.remove();

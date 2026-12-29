@@ -27,6 +27,11 @@
   var watch = null, beat = false, missed = 0, dialogOpen = false;
   var link = null;          // 作品交過來的專用通道
   var connected = false;    // 收到過招呼了沒
+  var key = '';             // 這一次開啟的暗號。守門程式打招呼時要帶著，外層才認（作品自己不知道暗號）
+  // 一秒內最多收這麼多則訊息。正常的作品一秒頂多幾十則（每次存檔一則），超過就是故意灌訊息想拖慢這一頁
+  var FLOOD = 300;
+  var got = 0;
+  var pendingSave = null, saveTimer = null, lastSaved = null;
 
   function fail(title, text, link) {
     $('title').textContent = title;
@@ -52,17 +57,38 @@
     } catch (e) { return {}; }
   }
 
-  /** 把作品停掉（整個移除），並說明原因。按「重新開始」可以再開一次 */
+  // 遊戲的存檔由這一頁代為保存。作品可能一秒送來很多次，這裡只記最新的一份，最多半秒寫一次：
+  // 格式與大小的檢查、寫進瀏覽器的儲存空間都要花時間，每一則都做的話，作品可以靠狂送存檔把這一頁拖慢
+  function flushSave() {
+    if (pendingSave === null) return;
+    var text = C.acceptSave(pendingSave, saveId);
+    pendingSave = null;
+    if (text === null || text === lastSaved) return;
+    lastSaved = text;
+    try { localStorage.setItem(saveKey, text); } catch (err) { /* 存不下就算了，不影響遊玩 */ }
+  }
+  function queueSave(d) {
+    pendingSave = d;
+    if (saveTimer) return;
+    flushSave();
+    saveTimer = setTimeout(function () { saveTimer = null; flushSave(); }, 500);
+  }
+  // 離開這一頁之前，把還沒寫進去的最後一筆存好
+  window.addEventListener('pagehide', flushSave);
+
   function unlink() {
     if (link) { link.onmessage = null; try { link.close(); } catch (e) {} }
     link = null;
     connected = false;
   }
 
+  /** 把作品停掉（整個移除），並說明原因。按「重新開始」可以再開一次 */
   function halt(text) {
     clearInterval(watch);
     unlink();
+    flushSave();
     if (frame) { frame.remove(); frame = null; }
+    $('stage').hidden = true;
     var msg = $('msg');
     msg.textContent = '';
     msg.appendChild(A.el('p', '', text));
@@ -77,6 +103,7 @@
   // 用「看了幾次」來算，不用時鐘：這一頁自己被拖慢、或分頁在背景時，不會冤枉作品
   function tick() {
     if (!frame) return;
+    got = 0;
     if (beat || dialogOpen || document.hidden) { beat = false; missed = 0; return; }
     // 還沒收到招呼：作品的第一段程式還沒跑完。可能是一開始就卡死，也可能只是一開始就跳出對話框
     // （這時候它還來不及交出專用通道）。對話框開著時這一頁會失去焦點，所以沒有焦點就先不算
@@ -87,55 +114,57 @@
   function start() {
     clearInterval(watch);
     unlink();
+    flushSave();
     if (frame) frame.remove();
     frame = document.createElement('iframe');
     frame.title = $('title').textContent;
     frame.setAttribute('sandbox', C.SANDBOX);
-    frame.setAttribute('allow', 'fullscreen; autoplay; gamepad');
+    // 不給作品自己進全螢幕的權限：全螢幕會把上面那一行「這是同學的作品」的提醒蓋掉。
+    // 要全螢幕由這一頁的按鈕來做，提醒會一起留在畫面上
+    frame.setAttribute('allow', 'autoplay; gamepad');
     // 作品的最前面會加上連線限制和守門程式（見 core.js 的 wrapGame）
-    frame.srcdoc = C.wrapGame(html, { id: saveId, saved: loadSave(), origin: location.origin });
+    key = C.newKey();
+    frame.srcdoc = C.wrapGame(html, { id: saveId, saved: loadSave(), origin: location.origin, key: key });
     // 鍵盤操作的遊戲要先讓遊戲畫面取得焦點，按鍵才收得到
     frame.addEventListener('load', function () { try { frame.focus(); } catch (e) {} });
     $('msg').hidden = true;
     $('notice').hidden = true;
-    beat = true; missed = 0; dialogOpen = false;
+    beat = true; missed = 0; dialogOpen = false; got = 0;
     watch = setInterval(tick, 1000);
-    document.body.appendChild(frame);
+    $('stage').hidden = false;
+    $('stage').appendChild(frame);
   }
 
-  // 只收自己那個遊戲框送來的訊息
+  // 守門程式從專用通道送來的訊息
+  function onGuard(x) {
+    if (!frame || !x) return;
+    if (++got > FLOOD) { halt('這個作品不斷送出大量訊息，已經停止。'); return; }
+    if (x.arcade === 'beat') beat = true;
+    // 對話框開著的時候作品是停住的，不算卡死
+    else if (x.arcade === 'dialog') { dialogOpen = x.open === true; beat = true; }
+    else if (x.arcade === 'flag') {
+      if (x.code === 'frames') halt('這個作品產生了系統拿不掉、或檢查不到的內嵌網頁，已經停止。');
+      else if (x.code === 'leak') halt('這個作品想繞過連線限制、連到沒有列出的網站，已經停止。');
+      else if (x.code === 'dialogs') note('對話框太多，已停用');
+      // 被擋下的連線（net）不用處理，擋下就好
+    }
+    else if (x.arcade === 'save') queueSave(x);
+  }
+
+  // 一般的訊息只認一種：守門程式帶著暗號打的招呼，同時交出一條專用通道。之後的訊息都只從那條通道收。
+  // 作品自己也送得出一般的訊息，但它不知道暗號，所以假裝不了守門程式
+  // （以前不看暗號，作品送一則「對話框開著」就能讓這一頁永遠不判定它卡死）。
   window.addEventListener('message', function (e) {
     if (!frame || e.source !== frame.contentWindow || !e.data) return;
     var d = e.data;
-    if (d.arcade === 'hello') {
-      // 作品自己重新整理時會再打一次招呼、換一條新的通道
-      unlink();
-      connected = true;
-      beat = true;
-      dialogOpen = false;
-      if (e.ports && e.ports[0]) {
-        link = e.ports[0];
-        link.onmessage = function (m) {
-          var x = m.data;
-          if (this !== link || !x) return;
-          if (x.arcade === 'beat') beat = true;
-          // 對話框開著的時候作品是停住的，不算卡死
-          else if (x.arcade === 'dialog') { dialogOpen = x.open === true; beat = true; }
-        };
-      }
-      return;
-    }
-    if (d.arcade === 'beat') { beat = true; return; }   // 沒有專用通道的舊瀏覽器才會走這裡
-    if (d.arcade === 'dialog') { dialogOpen = d.open === true; beat = true; return; }
-    if (d.arcade === 'flag') {
-      if (d.code === 'frames') halt('這個作品不斷產生內嵌的網頁，已經停止。');
-      else if (d.code === 'dialogs') note('對話框太多，已停用');
-      return;   // 被擋下的連線（net）不用處理，擋下就好
-    }
-    // 遊戲的存檔由這一頁代為保存，格式和大小都合格才收
-    var text = C.acceptSave(d, saveId);
-    if (text === null) return;
-    try { localStorage.setItem(saveKey, text); } catch (err) { /* 存不下就算了，不影響遊玩 */ }
+    if (d.arcade !== 'hello' || d.k !== key || !e.ports || !e.ports[0]) return;
+    // 作品自己重新整理時，守門程式會再打一次招呼、換一條新的通道
+    unlink();
+    connected = true;
+    beat = true;
+    dialogOpen = false;
+    link = e.ports[0];
+    link.onmessage = function (m) { if (this === link) onGuard(m.data); };
   });
 
   // 作品想把自己的畫面換成別的網頁：瀏覽器已經照這一頁的框架限制擋下了，這裡把它停掉並說明
@@ -148,8 +177,10 @@
   $('restart').addEventListener('click', start);
   $('full').addEventListener('click', function () {
     if (!frame) return;
-    var f = frame.requestFullscreen || frame.webkitRequestFullscreen;
-    if (f) f.call(frame);
+    // 把提醒那一行和作品一起放大，不是只放大作品
+    var stage = $('stage');
+    var f = stage.requestFullscreen || stage.webkitRequestFullscreen;
+    if (f) f.call(stage);
   });
 
   async function loadPublishedGame() {

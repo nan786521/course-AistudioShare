@@ -317,7 +317,7 @@
         return;
       }
       picked = { file: f, bytes: r.bytes };
-      showFileInfo(label + '　已通過自動檢查', v.warn);
+      showFileInfo(label + '　已通過自動檢查', v.warn.concat(v.net ? [v.net] : []));
     } catch (err) {
       if (seq !== checkSeq) return;
       checking = false;
