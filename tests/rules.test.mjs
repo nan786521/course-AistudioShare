@@ -750,6 +750,40 @@ test('投票：每人一組的代碼，換裝置還是同一張票', async () =>
   if (all.size !== 1) throw new Error('應該只有一張票單，實際 ' + all.size);
 });
 
+test('投票：老師中途把每人票數調低，已經投超過的人可以把票拿掉，但不能再加', async () => {
+  await openVoting({ max: 3 });
+  const a = await joinClass('A1');
+  const v = a.doc('votes/u_A1_c1');
+  await assertSucceeds(v.set(ballot({ games: ['001', '002', '003'] })));
+  await openVoting({ max: 1 });
+  await assertFails(v.set(ballot({ games: ['001', '002', '003'] })));          // 原封不動重送：沒有變少
+  await assertFails(v.set(ballot({ games: ['003', '002', '001'] })));          // 換順序也一樣
+  await assertSucceeds(v.set(ballot({ games: ['001', '002'] })));              // 拿掉一票：還是比上限多，但比原本少
+  await assertFails(v.set(ballot({ games: ['001', '003'] })));                 // 一樣多：不行
+  await assertSucceeds(v.set(ballot({ games: ['002'] })));
+  await assertFails(v.set(ballot({ games: ['002', '003'] })));                 // 降到上限以內之後，不能再超過
+  await assertSucceeds(v.set(ballot({ games: ['003'] })));                     // 上限以內照常可以改
+  // 第一次投就超過上限：不行
+  const b = await joinClass('A2');
+  await assertFails(b.doc('votes/u_A2_c1').set(ballot({ games: ['001', '002'] })));
+  // 上一輪留下來的票不算「原本的」：換輪次之後不能靠它超過上限
+  await openVoting({ max: 3 });
+  await assertSucceeds(b.doc('votes/u_A2_c1').set(ballot({ games: ['001', '002', '003'] })));
+  await openVoting({ round: 'r2', max: 1 });
+  await assertFails(b.doc('votes/u_A2_c1').set(ballot({ round: 'r2', games: ['001', '002'] })));
+  await assertSucceeds(b.doc('votes/u_A2_c1').set(ballot({ round: 'r2', games: ['001'] })));
+});
+
+test('投票：班級被刪掉之後，就算代碼沒清乾淨也不能投', async () => {
+  await openVoting();
+  const a = await joinClass('A1');
+  await assertSucceeds(a.doc('votes/u_A1_c1').set(ballot()));
+  await assertSucceeds(owner.doc('classes/c1').delete());
+  await assertFails(a.doc('votes/u_A1_c1').set(ballot({ games: ['003'] })));
+  const b = await joinClass('A2');                                               // 代碼還在，通行證換得到
+  await assertFails(b.doc('votes/u_A2_c1').set(ballot()));
+});
+
 test('投票：老師關閉、換輪次或重設代碼後，就不能再投', async () => {
   await openVoting();
   const a = await joinClass('A1');

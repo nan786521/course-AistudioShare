@@ -112,7 +112,8 @@
     if (voting.open) {
       var left = voting.max - ballot.length;
       text += (text ? '　' : '') + '投票進行中，每人 ' + voting.max + ' 票。';
-      if (session) text += '你已投 ' + ballot.length + ' 票' + (left > 0 ? '，還有 ' + left + ' 票。' : '，票已用完。');
+      if (session && left < 0) text += '你已投 ' + ballot.length + ' 票，比現在的票數多：只有先投的 ' + voting.max + ' 票會算，可以取消幾票來調整。';
+      else if (session) text += '你已投 ' + ballot.length + ' 票' + (left > 0 ? '，還有 ' + left + ' 票。' : '，票已用完。');
     }
     $('voteText').textContent = text;
     $('voteJoin').hidden = !(voting.open && !session);
@@ -138,6 +139,10 @@
 
   async function toggleVote(id) {
     if (saving) return;
+    // 剛開頁面時，「這台裝置之前輸入過代碼沒有」還在讀。這時候就按投票的話先等它讀完，
+    // 不然會把輸入過代碼的人當成沒輸入過，又問一次
+    if (ballotLoading) { try { await ballotLoading; } catch (e) { /* 讀不到就當作還沒輸入過 */ } }
+    if (saving) return;
     if (!session) { pendingVote = id; askCode(); return; }
     var next = ballot.slice();
     var at = next.indexOf(id);
@@ -159,6 +164,7 @@
   }
 
   var pendingVote = null;   // 還沒輸入代碼就按了投票：輸入完接著投
+  var ballotLoading = null; // 剛開頁面、還在讀票單時是一個 Promise，讀完就清掉
 
   $('voteJoin').addEventListener('click', function () { pendingVote = null; askCode(); });
   // 共用的電腦：投完票按離開，下一個人要輸入自己的代碼才能投
@@ -212,7 +218,10 @@
     render();
     // 之前在這台裝置輸入過代碼的話，把已經投的票顯示出來
     if (voting.open) {
-      try { await loadBallot(); render(); } catch (e) { /* 讀不到就當作還沒投 */ }
+      ballotLoading = loadBallot();
+      try { await ballotLoading; } catch (e) { /* 讀不到就當作還沒投 */ }
+      ballotLoading = null;
+      render();
     }
   })();
 })();

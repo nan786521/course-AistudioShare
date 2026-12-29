@@ -280,7 +280,8 @@ service cloud.firestore {
 
     // ───────────── 投票 ─────────────
 
-    // 每人一張票單，文件編號＝通行證的 key；內容是這一輪投給哪些作品
+    // 每人一張票單，文件編號＝通行證的 key；內容是這一輪投給哪些作品。
+    // 班級要還在：班級被刪掉之後，就算還有代碼沒清乾淨，也不能再投
     function validVote(d) {
       let v = site().voting;
       return v.open == true
@@ -288,8 +289,8 @@ service cloud.firestore {
         && d.keys().hasAll(['round', 'games', 'classId', 'at'])
         && d.round == v.round
         && d.classId == session().classId
+        && exists(/databases/$(database)/documents/classes/$(d.classId))
         && d.games is list
-        && d.games.size() <= v.max
         && d.games.toSet().size() == d.games.size()
         && site().ids.hasAll(d.games)
         && d.at == request.time;
@@ -298,7 +299,15 @@ service cloud.firestore {
     match /votes/{key} {
       allow get: if isTeacher() || (sessionLive() && session().key == key);
       allow list, delete: if isTeacher();
-      allow create, update: if sessionLive() && session().key == key && validVote(request.resource.data);
+      allow create: if sessionLive() && session().key == key && validVote(request.resource.data)
+        && request.resource.data.games.size() <= site().voting.max;
+      // 老師在投票中途把每人票數調低時，已經投超過的人要能把票拿掉：
+      // 所以除了「不超過票數」，同一輪裡「比原本少」的修改也允許（計票時每張票只算前面幾票，見 core.js 的 tallyVotes）
+      allow update: if sessionLive() && session().key == key && validVote(request.resource.data)
+        && (request.resource.data.games.size() <= site().voting.max
+            || (resource.data.round == request.resource.data.round
+                && resource.data.games is list
+                && request.resource.data.games.size() < resource.data.games.size()));
     }
   }
 }

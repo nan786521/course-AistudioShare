@@ -449,18 +449,20 @@
 
   // ───────── 計票 ─────────
 
-  /** 只算這一輪、而且投給目前上架中作品的票。回傳每個作品的票數與投票人數 */
-  function tallyVotes(ballots, round, validIds) {
+  /** 只算這一輪、而且投給目前上架中作品的票；每張票最多算 max 票（不給就不限）。回傳每個作品的票數與投票人數 */
+  function tallyVotes(ballots, round, validIds, max) {
     var counts = {}, voters = 0;
     (ballots || []).forEach(function (b) {
       if (!b || b.round !== round || !Array.isArray(b.games)) return;
-      var seen = {}, any = false;
+      var seen = {}, used = 0;
       b.games.forEach(function (id) {
         if (seen[id] || (validIds && validIds.indexOf(id) < 0)) return;
-        seen[id] = true; any = true;
+        // 每張票只算前面 max 票：老師中途把每人票數調低時，之前投超過的不會多算
+        if (max != null && used >= max) return;
+        seen[id] = true; used++;
         counts[id] = (counts[id] || 0) + 1;
       });
-      if (any) voters++;
+      if (used) voters++;
     });
     return { counts: counts, voters: voters };
   }

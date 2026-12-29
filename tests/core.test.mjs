@@ -222,6 +222,11 @@ test('計票：只算這一輪、上架中的作品，同一張票重複的不�
   ];
   assert.deepEqual(C.tallyVotes(ballots, 'r2', ['001', '002']), { counts: { '001': 2, '002': 1 }, voters: 2 });
   assert.deepEqual(C.tallyVotes([], 'r2', ['001']), { counts: {}, voters: 0 });
+  // 每張票最多算 max 票（老師中途把每人票數調低時，之前投超過的不多算）：只算先投的、而且還在架上的
+  const over = [{ round: 'r2', games: ['009', '001', '001', '002', '003'] }, { round: 'r2', games: ['003'] }];
+  assert.deepEqual(C.tallyVotes(over, 'r2', ['001', '002', '003'], 2), { counts: { '001': 1, '002': 1, '003': 1 }, voters: 2 });
+  assert.deepEqual(C.tallyVotes(over, 'r2', ['001', '002', '003'], 0), { counts: {}, voters: 0 });
+  assert.deepEqual(C.tallyVotes(over, 'r2', ['001', '002', '003']), { counts: { '001': 1, '002': 1, '003': 2 }, voters: 2 });
 });
 
 // ───────── 作品檢查 ─────────

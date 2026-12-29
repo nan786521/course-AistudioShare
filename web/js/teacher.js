@@ -899,7 +899,7 @@
   async function tally() {
     var v = C.normalizeVoting(site.voting);
     var ballots = rows(await db.collection('votes').where('round', '==', v.round).get());
-    lastTally = C.tallyVotes(ballots, v.round, site.ids);
+    lastTally = C.tallyVotes(ballots, v.round, site.ids, v.max);
     lastTally.at = new Date();
   }
 
