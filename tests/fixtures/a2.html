@@ -1,0 +1,19 @@
+<!doctype html>
+<html lang="zh-Hant">
+<head>
+<meta charset="utf-8">
+<title>點點樂</title>
+<meta name="description" content="一直點就對了">
+</head>
+<body>
+<h1 id="ver">A2</h1>
+<p>分數：<span id="score">0</span></p>
+<button id="hit">點我</button>
+<script>
+var s = Number(localStorage.getItem('score') || 0);
+var out = document.getElementById('score');
+out.textContent = s;
+document.getElementById('hit').onclick = function () { s++; localStorage.setItem('score', s); out.textContent = s; };
+</script>
+</body>
+</html>

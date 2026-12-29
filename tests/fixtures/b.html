@@ -1,0 +1,29 @@
+<!doctype html>
+<html lang="zh-Hant">
+<head>
+<meta charset="utf-8">
+<title>打磚塊</title>
+</head>
+<body>
+<h1 id="ver">B1</h1>
+<p>分數：<span id="score">0</span>　最高：<span id="best">0</span>　存了 <span id="n">0</span> 筆</p>
+<button id="hit">加十分</button>
+<button id="wipe">清除存檔</button>
+<script>
+// 故意和另一個遊戲用同一個鍵名，而且用「屬性」的寫法存取，確認各遊戲的存檔互不干擾
+function show() {
+  document.getElementById('score').textContent = localStorage.score || 0;
+  document.getElementById('best').textContent = localStorage.best || 0;
+  document.getElementById('n').textContent = localStorage.length;
+}
+document.getElementById('hit').onclick = function () {
+  var s = Number(localStorage.score || 0) + 10;
+  localStorage.score = s;
+  if (s > Number(localStorage.best || 0)) localStorage.best = s;
+  show();
+};
+document.getElementById('wipe').onclick = function () { localStorage.clear(); show(); };
+show();
+</script>
+</body>
+</html>

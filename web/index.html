@@ -1,0 +1,64 @@
+<!doctype html>
+<html lang="zh-Hant">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>遊戲大廳｜同學作品試玩</title>
+<meta name="description" content="同學用 AI Studio 製作的網頁遊戲集結，點進去就能試玩。">
+<link rel="icon" href="favicon.svg" type="image/svg+xml">
+<link rel="stylesheet" href="css/site.css">
+</head>
+<body>
+<header>
+  <h1>遊戲大廳</h1>
+  <p class="sub">同學用 AI Studio 做的網頁遊戲，點卡片就能玩。</p>
+  <p class="sub" id="maskNote" hidden></p>
+  <p class="links"><a class="btn" href="submit.html">交作品</a></p>
+</header>
+
+<div class="vote-bar" id="voteBar" hidden>
+  <div class="vote-bar-in">
+    <span class="grow" id="voteText"></span>
+    <button class="btn primary small" id="voteJoin" type="button" hidden>輸入代碼開始投票</button>
+  </div>
+</div>
+
+<div class="bar">
+  <div class="bar-in">
+    <input type="search" id="q" placeholder="搜尋遊戲名稱或作者" aria-label="搜尋遊戲名稱或作者">
+    <div class="chips" id="classes" role="group" aria-label="依班級篩選"></div>
+    <span class="count" id="count" aria-live="polite"></span>
+  </div>
+</div>
+
+<main>
+  <div class="grid" id="grid"></div>
+  <p class="empty" id="empty" hidden></p>
+</main>
+
+<footer><a href="teacher.html">老師管理</a></footer>
+
+<dialog id="codeDlg" aria-labelledby="codeDlgTitle">
+  <form id="codeForm" method="dialog">
+    <h2 id="codeDlgTitle">輸入代碼</h2>
+    <p class="sub">投票前要先輸入老師給的代碼。</p>
+    <label class="field"><span>代碼</span>
+      <input type="text" id="codeInput" autocomplete="off" autocapitalize="characters" spellcheck="false" maxlength="20">
+    </label>
+    <p class="err" id="codeErr" hidden></p>
+    <div class="dlg-acts">
+      <button class="btn" type="button" id="codeCancel">取消</button>
+      <button class="btn primary" type="submit" id="codeOk">確定</button>
+    </div>
+  </form>
+</dialog>
+
+<script src="/__/firebase/13.5.1/firebase-app-compat.js"></script>
+<script src="/__/firebase/13.5.1/firebase-auth-compat.js"></script>
+<script src="/__/firebase/13.5.1/firebase-firestore-compat.js"></script>
+<script src="/__/firebase/init.js?useEmulator=true"></script>
+<script src="js/core.js"></script>
+<script src="js/fb.js"></script>
+<script src="js/lobby.js"></script>
+</body>
+</html>

@@ -1,0 +1,218 @@
+<!doctype html>
+<html lang="zh-Hant">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>老師管理｜遊戲大廳</title>
+<meta name="robots" content="noindex">
+<link rel="icon" href="favicon.svg" type="image/svg+xml">
+<link rel="stylesheet" href="css/site.css">
+</head>
+<body>
+<header>
+  <h1>老師管理</h1>
+  <p class="sub">審核學生作品、管理班級代碼、設定大廳顯示與投票。</p>
+  <div class="who" id="who" hidden>
+    <span id="whoText"></span>
+    <button class="btn small" type="button" id="logout">登出</button>
+    <a class="btn small" href="index.html" target="_blank" rel="noopener">看大廳</a>
+  </div>
+</header>
+
+<main>
+  <p class="sub" id="loading">載入中…</p>
+
+  <section class="panel narrow-page" id="gate" hidden>
+    <h2 id="gateTitle">老師登入</h2>
+    <p id="gateText">請用學校的 Google 帳號登入。</p>
+    <p class="err" id="gateErr" hidden></p>
+    <div class="dlg-acts">
+      <button class="btn" type="button" id="gateLogout" hidden>登出，換一個帳號</button>
+      <button class="btn primary" type="button" id="login">用 Google 帳號登入</button>
+      <button class="btn primary" type="button" id="claim" hidden>認領，成為管理者</button>
+    </div>
+  </section>
+
+  <section id="app" hidden>
+    <div class="tabs" role="tablist">
+      <button class="tab" type="button" role="tab" data-tab="review" aria-selected="true">待審作品 <span id="nReview"></span></button>
+      <button class="tab" type="button" role="tab" data-tab="games" aria-selected="false">已上架作品 <span id="nGames"></span></button>
+      <button class="tab" type="button" role="tab" data-tab="classes" aria-selected="false">班級與代碼</button>
+      <button class="tab" type="button" role="tab" data-tab="settings" aria-selected="false">顯示與投票</button>
+    </div>
+
+    <!-- 待審作品 -->
+    <section id="tab-review">
+      <div class="toolbar">
+        <label class="pub"><span>顯示</span>
+          <select id="subFilter">
+            <option value="pending">等待審核的</option>
+            <option value="all">全部（含已上架、已退回、未傳完）</option>
+          </select>
+        </label>
+        <span class="grow"></span>
+        <button class="btn small" type="button" id="reload">重新整理</button>
+      </div>
+      <ul class="list" id="subs"></ul>
+      <p class="empty" id="subsEmpty" hidden></p>
+    </section>
+
+    <!-- 已上架作品 -->
+    <section id="tab-games" hidden>
+      <div class="toolbar">
+        <input type="search" class="grow" id="gameFilter" placeholder="搜尋編號、名稱、班級、姓名" aria-label="搜尋已上架作品">
+        <span class="count" id="gameCount"></span>
+        <button class="btn" type="button" id="directAdd">直接上架檔案</button>
+      </div>
+      <ul class="list" id="games"></ul>
+      <p class="empty" id="gamesEmpty" hidden></p>
+    </section>
+
+    <!-- 班級與代碼 -->
+    <section id="tab-classes" hidden>
+      <div class="panel">
+        <h2>新增班級</h2>
+        <form id="classForm" class="row">
+          <label class="field"><span>班級名稱</span>
+            <input type="text" id="className" maxlength="20" placeholder="例如：資一甲" autocomplete="off">
+          </label>
+          <label class="field"><span>學生怎麼驗證</span>
+            <select id="classMode">
+              <option value="class">全班共用一組代碼</option>
+              <option value="person">每人一組代碼</option>
+            </select>
+          </label>
+          <label class="field narrow" id="classSeatsField" hidden><span>人數</span>
+            <input type="number" id="classSeats" min="1" max="99" value="40">
+          </label>
+          <div class="field narrow"><button class="btn primary" type="submit" id="classAdd">新增</button></div>
+        </form>
+        <p class="hint">全班共用一組：寫在黑板上就能用，最省事；但系統分不出誰是誰，投票只能做到「每個瀏覽器一張票」。<br>每人一組：要發給每位學生，可以列印成小紙條；一人一票，換裝置也算同一個人。</p>
+      </div>
+      <div id="classes"></div>
+      <p class="empty" id="classesEmpty" hidden>還沒有班級。先新增一個班，學生才有代碼可以交作品。</p>
+    </section>
+
+    <!-- 顯示與投票 -->
+    <section id="tab-settings" hidden>
+      <div class="panel">
+        <h2>大廳顯示</h2>
+        <div class="pub">
+          <label>作者顯示
+            <select id="mask">
+              <option value="none">正常顯示</option>
+              <option value="author">遮蔽作者</option>
+              <option value="all">遮蔽作者與班級</option>
+            </select>
+          </label>
+          <label>大廳排序
+            <select id="sort">
+              <option value="random">亂數</option>
+              <option value="title">依名稱</option>
+            </select>
+          </label>
+        </div>
+        <p class="hint">遮蔽時，作者（與班級）不會出現在公開的資料裡，不只是畫面上藏起來。亂數排序是每位訪客看到的順序都不同。</p>
+      </div>
+
+      <div class="panel">
+        <h2>投票</h2>
+        <div class="toolbar">
+          <span class="grow" id="voteState"></span>
+          <button class="btn primary" type="button" id="voteToggle"></button>
+        </div>
+        <div class="pub">
+          <label>每人可投
+            <select id="voteMax">
+              <option>1</option><option>2</option><option>3</option><option>4</option><option>5</option>
+              <option>6</option><option>7</option><option>8</option><option>9</option><option>10</option>
+            </select>
+            票
+          </label>
+          <button class="btn small danger" type="button" id="voteReset">開始新的一輪（清空所有票）</button>
+        </div>
+        <p class="hint">要有代碼才能投票。每人一組代碼的班級是一人一張票；全班共用代碼的班級是每個瀏覽器一張票，沒辦法防止同一個人換瀏覽器再投。同學可以投給自己的作品，系統不會擋。</p>
+
+        <h3>目前票數</h3>
+        <div class="toolbar">
+          <span class="grow" id="tallyInfo">還沒計票。</span>
+          <button class="btn small" type="button" id="tally">重新計票</button>
+          <button class="btn small" type="button" id="publishResults"></button>
+        </div>
+        <div class="table-wrap">
+          <table id="tallyTable" hidden>
+            <thead><tr><th class="num">名次</th><th>編號</th><th>遊戲名稱</th><th>班級</th><th>作者</th><th class="num">票數</th></tr></thead>
+            <tbody id="tallyBody"></tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+  </section>
+</main>
+
+<!-- 編輯作品資料／直接上架 -->
+<dialog id="editDlg" aria-labelledby="editTitle">
+  <form id="editForm" novalidate>
+    <h2 id="editTitle">編輯作品</h2>
+    <label class="field" id="editFileField"><span>遊戲檔（.html，最大 5 MB）</span>
+      <input type="file" id="editFile" accept=".html,.htm,text/html">
+    </label>
+    <p class="hint" id="editFileInfo" hidden></p>
+    <label class="field"><span>遊戲名稱</span><input type="text" id="eTitle" maxlength="60" autocomplete="off"></label>
+    <label class="field"><span>簡介</span><textarea id="eDesc" maxlength="200"></textarea></label>
+    <div class="row">
+      <label class="field"><span>班級</span><input type="text" id="eCls" maxlength="20" list="clsList" autocomplete="off"></label>
+      <label class="field narrow"><span>座號</span><input type="number" id="eSeat" min="1" max="99"></label>
+      <label class="field"><span>姓名</span><input type="text" id="eName" maxlength="20" autocomplete="off"></label>
+    </div>
+    <datalist id="clsList"></datalist>
+    <div class="row">
+      <label class="field"><span>大廳上顯示</span>
+        <select id="eMode"><option value="nick">暱稱</option><option value="real">本名</option></select>
+      </label>
+      <label class="field"><span>暱稱</span><input type="text" id="eNick" maxlength="20" autocomplete="off"></label>
+    </div>
+    <p class="note warn" id="eRealNote" hidden>選「本名」會把學生姓名公開在網站上，請先確認學生同意。</p>
+    <div id="editErrs"></div>
+    <div class="dlg-acts">
+      <button class="btn" type="button" id="editCancel">取消</button>
+      <button class="btn primary" type="submit" id="editSave">儲存</button>
+    </div>
+  </form>
+</dialog>
+
+<!-- 退回原因 -->
+<dialog id="rejectDlg" aria-labelledby="rejectTitle">
+  <form id="rejectForm">
+    <h2 id="rejectTitle">退回作品</h2>
+    <label class="field"><span>退回原因（學生會看到）</span>
+      <textarea id="rejectNote" maxlength="200"></textarea>
+    </label>
+    <div class="dlg-acts">
+      <button class="btn" type="button" id="rejectCancel">取消</button>
+      <button class="btn primary" type="submit">退回</button>
+    </div>
+  </form>
+</dialog>
+
+<!-- 預覽 -->
+<dialog id="previewDlg" class="wide" aria-label="預覽作品">
+  <div class="dlg-head">
+    <span class="grow" id="previewName"></span>
+    <button class="btn small" type="button" id="previewClose">關閉</button>
+  </div>
+  <iframe id="previewFrame" title="預覽作品"></iframe>
+</dialog>
+
+<input type="file" id="replaceFile" accept=".html,.htm,text/html" hidden>
+<div id="printArea"></div>
+
+<script src="/__/firebase/13.5.1/firebase-app-compat.js"></script>
+<script src="/__/firebase/13.5.1/firebase-auth-compat.js"></script>
+<script src="/__/firebase/13.5.1/firebase-firestore-compat.js"></script>
+<script src="/__/firebase/init.js?useEmulator=true"></script>
+<script src="js/core.js"></script>
+<script src="js/fb.js"></script>
+<script src="js/teacher.js"></script>
+</body>
+</html>

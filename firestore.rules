@@ -1,0 +1,253 @@
+rules_version = '2';
+
+// 遊戲大廳線上版：資料庫安全規則
+//
+// 原則：沒有明確允許的一律拒絕。
+//   老師 ＝ 學校 Google 帳號，而且是認領者（config/owner）或在 teachers 名單內。
+//   學生 ＝ 匿名登入後，用老師發的代碼換到一張「通行證」（sessions/{uid}）。
+//   訪客 ＝ 什麼都沒有，只能讀公開清單與已上架的遊戲內容。
+//
+// 這份規則是唯一的把關處，網頁上的檢查只是為了好用，不能當作保護。
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // ───────────── 身分 ─────────────
+
+    function signedIn() {
+      return request.auth != null;
+    }
+
+    function isSchoolGoogle() {
+      return signedIn()
+        && request.auth.token.firebase.sign_in_provider == 'google.com'
+        && request.auth.token.email_verified == true
+        && request.auth.token.email.matches('[^@]+@mail[.]tncvs[.]tn[.]edu[.]tw');
+    }
+
+    function isOwner() {
+      return isSchoolGoogle()
+        && exists(/databases/$(database)/documents/config/owner)
+        && get(/databases/$(database)/documents/config/owner).data.uid == request.auth.uid;
+    }
+
+    function isTeacher() {
+      return isOwner()
+        || (isSchoolGoogle() && exists(/databases/$(database)/documents/teachers/$(request.auth.uid)));
+    }
+
+    function hasSession() {
+      return signedIn() && exists(/databases/$(database)/documents/sessions/$(request.auth.uid));
+    }
+
+    function session() {
+      return get(/databases/$(database)/documents/sessions/$(request.auth.uid)).data;
+    }
+
+    // 通行證還有效：當初用的代碼沒有被老師重設或刪除
+    function sessionLive() {
+      return hasSession() && exists(/databases/$(database)/documents/codes/$(session().code));
+    }
+
+    function classData(classId) {
+      return get(/databases/$(database)/documents/classes/$(classId)).data;
+    }
+
+    function site() {
+      return get(/databases/$(database)/documents/config/site).data;
+    }
+
+    // ───────────── 網站設定 ─────────────
+
+    // 公開清單：大廳只讀這一份（已上架作品、遮蔽與排序設定、投票開關）
+    match /config/site {
+      allow get: if true;
+      allow write: if isTeacher();
+    }
+
+    // 認領者：系統剛建好時，第一個用學校 Google 帳號按下「認領」的人。之後不能從網頁改
+    match /config/owner {
+      allow get: if isSchoolGoogle();
+      allow create: if isSchoolGoogle()
+        && request.resource.data.keys().hasOnly(['uid', 'at'])
+        && request.resource.data.uid == request.auth.uid
+        && request.resource.data.at == request.time;
+      allow update, delete: if false;
+    }
+
+    // 老師自己用的狀態（下一個作品編號）
+    match /config/state {
+      allow read, write: if isTeacher();
+    }
+
+    // 其他老師名單：只有認領者能增減
+    match /teachers/{uid} {
+      allow get: if isOwner() || (signedIn() && request.auth.uid == uid);
+      allow list, write: if isOwner();
+    }
+
+    // ───────────── 班級與代碼 ─────────────
+
+    match /classes/{classId} {
+      allow get: if isTeacher() || (sessionLive() && session().classId == classId);
+      allow list, write: if isTeacher();
+    }
+
+    // 文件編號就是代碼本身：知道代碼才查得到，不能列出全部
+    match /codes/{code} {
+      allow get: if signedIn();
+      allow list, write: if isTeacher();
+    }
+
+    // 通行證：把這個匿名登入綁到某個班級（或某個座號）。內容必須和代碼文件一致，不能自己亂填
+    // key 是這個人的身分：全班共用一組代碼時是「這個瀏覽器」，每人一組時是「班級＋座號」。
+    // 每人一組的 key 不跟著代碼走，所以老師重設代碼後，學生用新代碼進來還是同一個人
+    // （之前交的作品、投的票都還在）；拿舊代碼的人則因為代碼已不存在而什麼都做不了。
+    function validSession(d) {
+      let c = get(/databases/$(database)/documents/codes/$(d.code)).data;
+      return d.keys().hasOnly(['code', 'classId', 'cls', 'kind', 'seat', 'key', 'at'])
+        && d.keys().hasAll(['code', 'classId', 'cls', 'kind', 'seat', 'key', 'at'])
+        && d.code is string && d.code.matches('[A-Z0-9]{4,16}')
+        && d.classId == c.classId && d.cls == c.cls && d.kind == c.kind && d.seat == c.seat
+        && ((c.kind == 'person' && d.key == 'p_' + c.classId + '_' + string(c.seat))
+            || (c.kind == 'class' && d.key == 'u_' + request.auth.uid))
+        && d.at == request.time;
+    }
+
+    match /sessions/{uid} {
+      allow get: if signedIn() && request.auth.uid == uid;
+      allow create, update: if signedIn() && request.auth.uid == uid && validSession(request.resource.data);
+      allow delete: if (signedIn() && request.auth.uid == uid) || isTeacher();
+    }
+
+    // 每班的收件計數。學生新增作品時必須在同一次寫入把它加一，超過上限就不能再交，
+    // 這樣即使班級代碼外流，被灌進來的檔案量也有上限
+    match /quota/{classId} {
+      allow read, write: if isTeacher();
+      allow update: if sessionLive() && session().classId == classId
+        && request.resource.data.keys().hasOnly(['n', 'last'])
+        && request.resource.data.n == resource.data.n + 1
+        && request.resource.data.n <= classData(classId).cap
+        && request.resource.data.last is string
+        && request.resource.data.last.matches('[A-Za-z0-9_]{3,80}')
+        && !exists(/databases/$(database)/documents/submissions/$(request.resource.data.last))
+        && existsAfter(/databases/$(database)/documents/submissions/$(request.resource.data.last));
+    }
+
+    // ───────────── 學生交的作品 ─────────────
+
+    function validSub(d) {
+      return d.keys().hasOnly(['key', 'uid', 'classId', 'cls', 'seat', 'name', 'mode', 'nick', 'title', 'desc', 'file',
+                               'size', 'stored', 'chunks', 'enc', 'status', 'rev', 'note', 'gameId', 'created', 'updated'])
+        && d.keys().hasAll(['key', 'uid', 'classId', 'cls', 'seat', 'name', 'mode', 'nick', 'title', 'desc', 'file',
+                            'size', 'stored', 'chunks', 'enc', 'status', 'rev', 'note', 'gameId', 'created', 'updated'])
+        && d.key == session().key
+        && d.uid == request.auth.uid
+        && d.classId == session().classId
+        && d.cls == session().cls
+        && d.seat is int && d.seat >= 1 && d.seat <= 99
+        && (session().kind == 'class' || d.seat == session().seat)
+        && d.name is string && d.name.size() >= 1 && d.name.size() <= 20
+        && d.mode in ['real', 'nick']
+        && d.nick is string && d.nick.size() <= 20 && (d.mode == 'real' || d.nick.size() >= 1)
+        && d.title is string && d.title.size() >= 1 && d.title.size() <= 60
+        && d.desc is string && d.desc.size() <= 200
+        && d.file is string && d.file.size() <= 120
+        && d.size is int && d.size >= 1 && d.size <= 5242880
+        && d.stored is int && d.stored >= 1 && d.stored <= 5242880
+        && d.chunks is int && d.chunks >= 1 && d.chunks <= 6
+        && d.enc in ['gzip', 'raw']
+        && d.status == 'uploading'
+        && d.rev is int
+        && d.updated == request.time;
+    }
+
+    match /submissions/{subId} {
+      allow get, list: if isTeacher() || (sessionLive() && resource.data.key == session().key);
+
+      // 新交一個作品：每人最多 3 個位置，而且班級要開放收件、計數要一起加一
+      allow create: if sessionLive()
+        && classData(session().classId).submitOpen == true
+        && subId in [session().key + '_0', session().key + '_1', session().key + '_2']
+        && validSub(request.resource.data)
+        && request.resource.data.rev == 1
+        && request.resource.data.note == ''
+        && request.resource.data.gameId == ''
+        && request.resource.data.created == request.time
+        && getAfter(/databases/$(database)/documents/quota/$(session().classId)).data.n
+             == get(/databases/$(database)/documents/quota/$(session().classId)).data.n + 1
+        && getAfter(/databases/$(database)/documents/quota/$(session().classId)).data.last == subId;
+
+      allow update: if isTeacher()
+        // 重新上傳：狀態回到「上傳中」、版次加一；老師填的欄位（退回原因、作品編號）不能動
+        || (sessionLive()
+            && resource.data.key == session().key
+            && classData(session().classId).submitOpen == true
+            && validSub(request.resource.data)
+            && request.resource.data.rev == resource.data.rev + 1
+            && request.resource.data.note == resource.data.note
+            && request.resource.data.gameId == resource.data.gameId
+            && request.resource.data.created == resource.data.created)
+        // 上傳完成：只能把「上傳中」改成「待審」，其他欄位不能動
+        || (sessionLive()
+            && resource.data.key == session().key
+            && resource.data.status == 'uploading'
+            && request.resource.data.status == 'pending'
+            && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['status', 'updated'])
+            && request.resource.data.updated == request.time);
+
+      allow delete: if isTeacher();
+
+      // 檔案內容（壓縮後切塊）。只有「上傳中」才能寫，進入待審後內容就固定，老師看到的和核准的是同一份
+      match /chunks/{n} {
+        function sub() {
+          return get(/databases/$(database)/documents/submissions/$(subId)).data;
+        }
+        allow get, list: if isTeacher() || (sessionLive() && sub().key == session().key);
+        allow create, update: if sessionLive()
+          && sub().key == session().key
+          && sub().status == 'uploading'
+          && n.matches('[0-5]') && int(n) < sub().chunks
+          && request.resource.data.keys().hasOnly(['data'])
+          && request.resource.data.data is bytes
+          && request.resource.data.data.size() <= 950000;
+        allow delete: if isTeacher();
+      }
+    }
+
+    // ───────────── 已上架的作品 ─────────────
+
+    // 完整資料（含真實姓名、座號）只有老師讀得到；大廳顯示的內容另外寫在 config/site
+    match /games/{gameId} {
+      allow read, write: if isTeacher();
+
+      // 遊戲內容：上架中（pub == true）任何人都能讀，下架後只有老師能讀
+      match /chunks/{chunkId} {
+        allow get: if resource.data.pub == true || isTeacher();
+        allow list, write: if isTeacher();
+      }
+    }
+
+    // ───────────── 投票 ─────────────
+
+    // 每人一張票單，文件編號＝通行證的 key；內容是這一輪投給哪些作品
+    function validVote(d) {
+      let v = site().voting;
+      return v.open == true
+        && d.keys().hasOnly(['round', 'games', 'classId', 'at'])
+        && d.keys().hasAll(['round', 'games', 'classId', 'at'])
+        && d.round == v.round
+        && d.classId == session().classId
+        && d.games is list
+        && d.games.size() <= v.max
+        && d.games.toSet().size() == d.games.size()
+        && site().ids.hasAll(d.games)
+        && d.at == request.time;
+    }
+
+    match /votes/{key} {
+      allow get: if isTeacher() || (sessionLive() && session().key == key);
+      allow list, delete: if isTeacher();
+      allow create, update: if sessionLive() && session().key == key && validVote(request.resource.data);
+    }
+  }
+}

@@ -6,3 +6,9 @@ inbox/
 admin/
 start.cmd
 *.bak
+# Firebase 命令列與測試產生的檔案（除錯記錄可能含登入權杖）
+*-debug.log
+.firebase/
+node_modules/
+# 只在開啟登入方式時用一次的設定，內含聯絡信箱，不上傳
+firebase.auth.local.json

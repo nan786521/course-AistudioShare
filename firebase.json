@@ -1,0 +1,54 @@
+{
+  "firestore": {
+    "rules": "firestore.rules",
+    "indexes": "firestore.indexes.json",
+    "location": "asia-east1"
+  },
+  "hosting": {
+    "public": "web",
+    "ignore": ["**/.*", "**/node_modules/**"],
+    "headers": [
+      {
+        "source": "**",
+        "headers": [
+          { "key": "X-Content-Type-Options", "value": "nosniff" },
+          { "key": "Referrer-Policy", "value": "strict-origin-when-cross-origin" },
+          { "key": "Cache-Control", "value": "no-cache" }
+        ]
+      },
+      {
+        "source": "/play.html",
+        "headers": [
+          { "key": "Content-Security-Policy", "value": "frame-ancestors 'self'" }
+        ]
+      },
+      {
+        "source": "/@(index|submit|teacher).html",
+        "headers": [
+          {
+            "key": "Content-Security-Policy",
+            "value": "default-src 'self'; script-src 'self' https://apis.google.com; style-src 'self'; img-src 'self' data: blob:; connect-src 'self' https://*.googleapis.com http://127.0.0.1:*; frame-src 'self' https://tncvs-gamelevelup.firebaseapp.com http://127.0.0.1:*; frame-ancestors 'self'; base-uri 'self'; form-action 'self'; object-src 'none'"
+          }
+        ]
+      },
+      {
+        "source": "/",
+        "headers": [
+          {
+            "key": "Content-Security-Policy",
+            "value": "default-src 'self'; script-src 'self' https://apis.google.com; style-src 'self'; img-src 'self' data: blob:; connect-src 'self' https://*.googleapis.com http://127.0.0.1:*; frame-src 'self' https://tncvs-gamelevelup.firebaseapp.com http://127.0.0.1:*; frame-ancestors 'self'; base-uri 'self'; form-action 'self'; object-src 'none'"
+          }
+        ]
+      }
+    ]
+  },
+  "emulators": {
+    "auth": { "host": "127.0.0.1", "port": 8797 },
+    "firestore": { "host": "127.0.0.1", "port": 8796 },
+    "hosting": { "host": "127.0.0.1", "port": 8795 },
+    "hub": { "host": "127.0.0.1", "port": 8798 },
+    "logging": { "host": "127.0.0.1", "port": 8799 },
+    "ui": { "enabled": false },
+    "singleProjectMode": true
+  }
+}

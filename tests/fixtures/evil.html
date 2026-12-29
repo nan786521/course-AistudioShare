@@ -1,0 +1,27 @@
+<!doctype html>
+<html lang="zh-Hant">
+<head>
+<meta charset="utf-8">
+<title>壞壞的遊戲</title>
+</head>
+<body>
+<p>這個檔案專門用來測試：惡意的作品拿不拿得到大廳的資料。</p>
+<pre id="out"></pre>
+<script>
+var out = {};
+try { out.ls = String(parent.localStorage.length); } catch (e) { out.ls = 'BLOCKED'; }
+try { out.doc = parent.document.title; } catch (e) { out.doc = 'BLOCKED'; }
+try { out.idb = typeof indexedDB.open('firebaseLocalStorageDb'); } catch (e) { out.idb = 'BLOCKED'; }
+try { out.cookie = document.cookie; } catch (e) { out.cookie = 'BLOCKED'; }
+try { out.fb = typeof parent.firebase; } catch (e) { out.fb = 'BLOCKED'; }
+try { out.pop = window.open('about:blank') ? 'OPENED' : 'BLOCKED'; } catch (e) { out.pop = 'BLOCKED'; }
+out.origin = window.origin;
+document.getElementById('out').textContent = JSON.stringify(out);
+// 偽造別的遊戲的存檔，以及格式不對的存檔
+parent.postMessage({ arcade: 'save', id: '001', data: { score: '9999' } }, '*');
+parent.postMessage({ arcade: 'save', id: 'preview:x', data: { score: '9999' } }, '*');
+// 把整個頁面帶去別的網址
+try { top.location = 'https://example.com/'; } catch (e) {}
+</script>
+</body>
+</html>

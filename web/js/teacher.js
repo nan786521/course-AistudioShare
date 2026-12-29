@@ -1,0 +1,936 @@
+/*
+ * 老師管理頁：審核學生作品、管理已上架作品、班級與代碼、大廳顯示與投票。
+ * 這一頁做的每件事，資料庫的安全規則都會再檢查一次是不是老師，所以就算有人照著改網頁也改不了資料。
+ */
+(function () {
+  'use strict';
+  var C = window.ArcadeCore, A = window.Arcade;
+  var $ = A.$, el = A.el, db = A.db, FV = A.FV;
+
+  var me = null;
+  var site = C.buildSite({}, [], '');
+  var games = [];        // 已上架作品的完整資料（含姓名座號，只有老師讀得到）
+  var subs = [];         // 學生交來的作品
+  var classes = [];
+  var codes = [];        // 所有代碼（文件編號就是代碼）
+  var quota = {};        // 班級編號 → 收件計數
+  var shown = {};        // 哪些班的代碼表是展開的
+  var busy = false;
+  var lastTally = null;
+
+  var MASK_TEXT = { none: '正常顯示', author: '遮蔽作者', all: '遮蔽作者與班級' };
+  var SORT_TEXT = { random: '亂數', title: '依名稱' };
+  var STATUS = { uploading: ['未傳完', 'warn'], pending: ['等待審核', ''], approved: ['已上架', 'ok'], rejected: ['已退回', 'bad'] };
+  var MODE_TEXT = { class: '全班共用一組代碼', person: '每人一組代碼' };
+
+  // ───────── 小工具 ─────────
+
+  function rows(snap) {
+    return snap.docs.map(function (d) { var v = d.data(); v.id = d.id; return v; });
+  }
+
+  /** 執行一個動作：同時間只跑一個，出錯就用提示顯示原因 */
+  async function run(fn) {
+    if (busy) { A.toast('上一個動作還在進行，請稍候。'); return; }
+    busy = true;
+    document.body.setAttribute('aria-busy', 'true');
+    try { await fn(); } catch (e) { if (!(e && e.friendly)) console.error(e); A.toast(A.explain(e)); }
+    busy = false;
+    document.body.removeAttribute('aria-busy');
+  }
+
+  function fmtTime(t) {
+    if (!t) return '';
+    var d = t.toDate ? t.toDate() : new Date(t);
+    if (isNaN(d)) return '';
+    var p = function (n) { return n < 10 ? '0' + n : String(n); };
+    return d.getFullYear() + '/' + p(d.getMonth() + 1) + '/' + p(d.getDate()) + ' ' + p(d.getHours()) + ':' + p(d.getMinutes());
+  }
+
+  function button(text, cls, fn) {
+    var b = el('button', 'btn small' + (cls ? ' ' + cls : ''), text);
+    b.type = 'button';
+    b.addEventListener('click', fn);
+    return b;
+  }
+
+  function showErrors(box, list) {
+    box.textContent = '';
+    list.forEach(function (t) { box.appendChild(el('p', 'err', t)); });
+  }
+
+  function authorLine(e) {
+    return e.mode === 'real' ? '顯示本名' : '顯示暱稱「' + (e.nick || '') + '」';
+  }
+
+  // ───────── 讀取與儲存 ─────────
+
+  async function loadAll() {
+    var r = await Promise.all([
+      A.readSite(), db.collection('games').get(), db.collection('submissions').get(),
+      db.collection('classes').get(), db.collection('codes').get(), db.collection('quota').get()
+    ]);
+    site = r[0];
+    games = rows(r[1]);
+    subs = rows(r[2]);
+    classes = rows(r[3]).sort(function (a, b) { return a.name.localeCompare(b.name, 'zh-Hant'); });
+    codes = rows(r[4]);
+    quota = {};
+    rows(r[5]).forEach(function (q) { quota[q.id] = q.n || 0; });
+    await fixQuota();
+    renderAll();
+  }
+
+  // 收件計數如果和實際件數不一樣（例如學生上傳到一半失敗），以實際件數為準
+  async function fixQuota() {
+    var fixes = [];
+    classes.forEach(function (c) {
+      var real = subs.filter(function (s) { return s.classId === c.id; }).length;
+      if (quota[c.id] !== real) {
+        quota[c.id] = real;
+        fixes.push(db.doc('quota/' + c.id).set({ n: real, last: '' }));
+      }
+    });
+    if (fixes.length) await Promise.all(fixes);
+  }
+
+  /**
+   * 重新產生公開清單（大廳讀的那一份）。
+   * 每次都先從資料庫重讀作品，再套用設定寫回去，這樣兩台電腦同時操作也不會把對方的變更蓋掉。
+   * change 可以修改設定（遮蔽、排序、投票）。
+   */
+  async function saveSite(change) {
+    games = rows(await db.collection('games').get());
+    await db.runTransaction(async function (tx) {
+      var ref = db.doc('config/site');
+      var cur = await tx.get(ref);
+      var s = cur.exists ? cur.data() : {};
+      var next = { mask: s.mask, sort: s.sort, voting: Object.assign({}, s.voting) };
+      if (change) change(next);
+      site = C.buildSite(next, games, A.now());
+      tx.set(ref, site);
+    });
+  }
+
+  async function readStored(path, ids) {
+    var snaps = await Promise.all(ids.map(function (id) { return db.doc(path + '/' + id).get(); }));
+    return snaps.map(function (s) {
+      if (!s.exists) throw A.userError('這份作品的內容不完整，請退回讓學生重新上傳。');
+      return s.data().data.toUint8Array();
+    });
+  }
+
+  /**
+   * 把一份內容上架（新作品、學生交的更新版、老師換檔案都走這裡）。
+   * 做法：先把新內容寫進去但不公開 → 一次切換（作品資料、內容公開、學生那份標成已上架）→ 更新公開清單 → 刪掉舊內容。
+   * 中途失敗的話，大廳看到的還是舊的、完整的版本。
+   */
+  async function publish(o) {
+    var gid = o.gameId || '';
+    var old = null;
+    if (gid) {
+      var g = await db.doc('games/' + gid).get();
+      if (g.exists) old = g.data(); else gid = '';
+    }
+    if (!gid) {
+      // 取號：編號只增不減，刪掉的編號不會再用
+      gid = await db.runTransaction(async function (tx) {
+        var ref = db.doc('config/state');
+        var st = await tx.get(ref);
+        var n = (st.exists && st.data().nextId) || 1;
+        tx.set(ref, { nextId: n + 1 });
+        return C.padId(n);
+      });
+    }
+    var rev = old ? (old.rev || 1) + 1 : 1;
+    var online = old ? old.online !== false : true;
+    var chunk = function (r, i) { return db.doc('games/' + gid + '/chunks/' + r + '_' + i); };
+    var stamp = A.now();
+    var f = o.fields;
+    var meta = {
+      id: gid, title: f.title, desc: f.desc || '', cls: f.cls, seat: f.seat, name: f.name, mode: f.mode, nick: f.nick || '',
+      file: f.file || '', size: o.size, stored: o.stored, chunks: o.parts.length, enc: o.enc, rev: rev, online: online,
+      added: old ? old.added : stamp, updated: stamp, subId: o.sub ? o.sub.id : ((old && old.subId) || '')
+    };
+    var written = [];
+    try {
+      for (var i = 0; i < o.parts.length; i++) {
+        written.push(i);
+        await chunk(rev, i).set({ data: A.FBlob.fromUint8Array(o.parts[i]), pub: false });
+      }
+      await db.runTransaction(async function (tx) {
+        if (o.sub) {
+          var sref = db.doc('submissions/' + o.sub.id);
+          var cur = await tx.get(sref);
+          var d = cur.exists ? cur.data() : null;
+          // 連線不穩時這一段可能會重跑：如果上一次其實已經成功，就不用再做
+          if (d && d.status === 'approved' && d.gameId === gid && d.rev === o.sub.rev) return;
+          if (!d || d.status !== 'pending' || d.rev !== o.sub.rev) {
+            throw A.userError('學生剛剛重新上傳了這份作品，這次沒有上架。請重新整理後再審一次。');
+          }
+          tx.update(sref, { status: 'approved', gameId: gid, note: '', updated: FV.serverTimestamp() });
+        }
+        tx.set(db.doc('games/' + gid), meta);
+        for (var j = 0; j < o.parts.length; j++) tx.update(chunk(rev, j), { pub: online });
+      });
+    } catch (e) {
+      // 沒有成功就把剛寫的內容收掉，不留下沒人管的資料
+      await Promise.all(written.map(function (i) { return chunk(rev, i).delete().catch(function () {}); }));
+      throw e;
+    }
+    await saveSite();
+    if (old) {
+      await Promise.all(A.range(old.chunks || 0).map(function (i) { return chunk(old.rev || 1, i).delete().catch(function () {}); }));
+    }
+    return gid;
+  }
+
+  // ───────── 待審作品 ─────────
+
+  function renderSubs() {
+    var all = $('subFilter').value === 'all';
+    var list = subs.filter(function (s) { return all || s.status === 'pending'; });
+    list.sort(function (a, b) {
+      var ta = a.updated && a.updated.toMillis ? a.updated.toMillis() : 0;
+      var tb = b.updated && b.updated.toMillis ? b.updated.toMillis() : 0;
+      return ta - tb;   // 先交的先審
+    });
+    var ul = $('subs');
+    ul.textContent = '';
+    list.forEach(function (s) {
+      var li = el('li', 'item');
+      var info = el('div', 'grow');
+      info.appendChild(el('div', 'name', s.title));
+      var st = STATUS[s.status] || [s.status, ''];
+      var line = el('div', 'small');
+      line.appendChild(el('span', 'badge ' + st[1], st[0]));
+      if (s.gameId && s.status !== 'approved') line.appendChild(el('span', 'badge', 'No. ' + s.gameId + ' 的更新版'));
+      if (s.gameId && s.status === 'approved') line.appendChild(el('span', 'badge', 'No. ' + s.gameId));
+      line.appendChild(document.createTextNode('　' + s.cls + '　' + s.seat + ' 號　' + s.name + '　' + authorLine(s)));
+      info.appendChild(line);
+      info.appendChild(el('div', 'small', C.formatSize(s.size) + '　第 ' + s.rev + ' 版　' + fmtTime(s.updated) + (s.file ? '　' + s.file : '')));
+      if (s.desc) info.appendChild(el('div', 'small', '簡介：' + s.desc));
+      if (s.status === 'rejected' && s.note) info.appendChild(el('div', 'small', '退回原因：' + s.note));
+      li.appendChild(info);
+
+      var acts = el('div', 'acts');
+      if (s.status !== 'uploading') acts.appendChild(button('預覽', '', function () { openPreview(s.title, 'play.html?sub=' + encodeURIComponent(s.id)); }));
+      if (s.status === 'pending') {
+        acts.appendChild(button('核准上架', 'primary', function () { run(function () { return approve(s); }); }));
+        acts.appendChild(button('退回', '', function () { openReject(s); }));
+      }
+      acts.appendChild(button('刪除', 'danger', function () {
+        var extra = s.status === 'approved' ? '\n\n已經上架的 No. ' + s.gameId + ' 不會受影響，要下架請到「已上架作品」。' : '';
+        if (!confirm('確定要刪除 ' + s.cls + ' ' + s.seat + ' 號交的《' + s.title + '》嗎？\n\n學生那邊也會看不到這一筆，要重新交。' + extra)) return;
+        run(async function () { await removeSub(s); await loadAll(); A.toast('已刪除'); });
+      }));
+      li.appendChild(acts);
+      ul.appendChild(li);
+    });
+    var pending = subs.filter(function (s) { return s.status === 'pending'; }).length;
+    $('nReview').textContent = pending ? '（' + pending + '）' : '';
+    $('subsEmpty').hidden = list.length > 0;
+    $('subsEmpty').textContent = all ? '還沒有學生交作品。' : '目前沒有等待審核的作品。';
+  }
+
+  async function approve(sub) {
+    var snap = await db.doc('submissions/' + sub.id).get();
+    var s = snap.exists ? snap.data() : null;
+    if (!s || s.status !== 'pending' || s.rev !== sub.rev) {
+      await loadAll();
+      throw A.userError('這份作品剛剛有變動（學生重新上傳，或已經被處理），清單已更新，請再看一次。');
+    }
+    var parts = await readStored('submissions/' + sub.id + '/chunks', A.range(s.chunks).map(String));
+    var gid = await publish({
+      parts: parts, enc: s.enc, size: s.size, stored: s.stored, gameId: s.gameId,
+      fields: { title: s.title, desc: s.desc, cls: s.cls, seat: s.seat, name: s.name, mode: s.mode, nick: s.nick, file: s.file },
+      sub: { id: sub.id, rev: s.rev }
+    });
+    await loadAll();
+    A.toast('已上架 No. ' + gid + '《' + s.title + '》');
+  }
+
+  var rejecting = null;
+  function openReject(s) {
+    rejecting = s;
+    $('rejectNote').value = '';
+    $('rejectDlg').showModal();
+    $('rejectNote').focus();
+  }
+
+  async function reject(sub, note) {
+    await db.runTransaction(async function (tx) {
+      var ref = db.doc('submissions/' + sub.id);
+      var cur = await tx.get(ref);
+      var d = cur.exists ? cur.data() : null;
+      if (!d || d.status !== 'pending' || d.rev !== sub.rev) throw A.userError('這份作品剛剛有變動，沒有退回。請重新整理後再看一次。');
+      tx.update(ref, { status: 'rejected', note: note, updated: FV.serverTimestamp() });
+    });
+  }
+
+  async function removeSub(s) {
+    var cs = await db.collection('submissions/' + s.id + '/chunks').get();
+    var batch = db.batch();
+    cs.docs.forEach(function (d) { batch.delete(d.ref); });
+    batch.delete(db.doc('submissions/' + s.id));
+    if (quota[s.classId] != null && quota[s.classId] > 0) batch.update(db.doc('quota/' + s.classId), { n: FV.increment(-1) });
+    await batch.commit();
+  }
+
+  // ───────── 已上架作品 ─────────
+
+  function renderGames() {
+    var q = $('gameFilter').value.trim().toLowerCase();
+    var list = games.slice().sort(function (a, b) { return a.id < b.id ? -1 : 1; }).filter(function (g) {
+      if (!q) return true;
+      return [g.id, g.title, g.cls, g.name, g.nick, g.seat].join(' ').toLowerCase().indexOf(q) >= 0;
+    });
+    var ul = $('games');
+    ul.textContent = '';
+    list.forEach(function (g) {
+      var li = el('li', 'item');
+      var info = el('div', 'grow');
+      info.appendChild(el('div', 'name', 'No. ' + g.id + '　' + g.title));
+      var line = el('div', 'small');
+      line.appendChild(el('span', 'badge ' + (g.online !== false ? 'ok' : 'warn'), g.online !== false ? '上架中' : '已下架'));
+      line.appendChild(document.createTextNode('　' + g.cls + (site.mask === 'all' ? '（遮蔽中）' : '') + '　' + g.seat + ' 號　' + g.name));
+      info.appendChild(line);
+      info.appendChild(el('div', 'small', '大廳上顯示：' + (C.displayAuthor(g) || '（沒有）') + (site.mask !== 'none' ? '（遮蔽中）' : '') +
+        '　' + C.formatSize(g.size) + '　第 ' + g.rev + ' 版　' + fmtTime(g.updated)));
+      li.appendChild(info);
+
+      var acts = el('div', 'acts');
+      if (g.online !== false) acts.appendChild(button('試玩', '', function () { openPreview('No. ' + g.id + '　' + g.title, 'play.html?id=' + encodeURIComponent(g.id)); }));
+      acts.appendChild(button('編輯', '', function () { openEdit(g); }));
+      acts.appendChild(button('換檔案', '', function () { replacing = g; $('replaceFile').value = ''; $('replaceFile').click(); }));
+      acts.appendChild(button(g.online !== false ? '下架' : '重新上架', '', function () {
+        run(async function () { await setOnline(g, g.online === false); renderAll(); A.toast(g.online === false ? '已重新上架 No. ' + g.id : '已下架 No. ' + g.id); });
+      }));
+      acts.appendChild(button('刪除', 'danger', function () {
+        if (!confirm('確定要刪除 No. ' + g.id + '《' + g.title + '》嗎？\n\n大廳會移除這個作品，遊戲內容也會刪掉，無法復原。\n只是暫時不想公開的話，請改用「下架」。')) return;
+        run(async function () { await removeGame(g); await loadAll(); A.toast('已刪除 No. ' + g.id); });
+      }));
+      li.appendChild(acts);
+      ul.appendChild(li);
+    });
+    $('nGames').textContent = games.length ? '（' + games.length + '）' : '';
+    $('gameCount').textContent = list.length === games.length ? '共 ' + games.length + ' 個' : list.length + ' / ' + games.length + ' 個';
+    $('gamesEmpty').hidden = list.length > 0;
+    $('gamesEmpty').textContent = games.length ? '找不到符合的作品。' : '還沒有作品上架。核准學生交的作品，或用「直接上架檔案」。';
+  }
+
+  async function setOnline(g, online) {
+    var batch = db.batch();
+    batch.update(db.doc('games/' + g.id), { online: online, updated: A.now() });
+    A.range(g.chunks).forEach(function (i) { batch.update(db.doc('games/' + g.id + '/chunks/' + g.rev + '_' + i), { pub: online }); });
+    await batch.commit();
+    await saveSite();
+  }
+
+  async function removeGame(g) {
+    var cs = await db.collection('games/' + g.id + '/chunks').get();
+    var sdoc = g.subId ? await db.doc('submissions/' + g.subId).get() : null;
+    var batch = db.batch();
+    cs.docs.forEach(function (d) { batch.delete(d.ref); });
+    batch.delete(db.doc('games/' + g.id));
+    // 這個作品如果是學生交的，讓學生那邊也知道它被移除了
+    if (sdoc && sdoc.exists && sdoc.data().gameId === g.id) {
+      batch.update(sdoc.ref, sdoc.data().status === 'approved'
+        ? { status: 'rejected', note: '作品已被老師從大廳移除。', gameId: '', updated: FV.serverTimestamp() }
+        : { gameId: '' });
+    }
+    await batch.commit();
+    await saveSite();
+  }
+
+  // 編輯作品資料／直接上架，共用同一個對話框
+  var editing = null;      // 正在編輯的作品；直接上架時是 null
+  var picked = null;       // 直接上架時選好的檔案
+  var replacing = null;    // 正在換哪個作品的檔案
+
+  function fillEdit(v) {
+    $('eTitle').value = v.title || '';
+    $('eDesc').value = v.desc || '';
+    $('eCls').value = v.cls || '';
+    $('eSeat').value = v.seat || '';
+    $('eName').value = v.name || '';
+    $('eMode').value = v.mode === 'real' ? 'real' : 'nick';
+    $('eNick').value = v.nick || '';
+    $('eRealNote').hidden = $('eMode').value !== 'real';
+    showErrors($('editErrs'), []);
+    var dl = $('clsList');
+    dl.textContent = '';
+    classes.forEach(function (c) { var o = el('option'); o.value = c.name; dl.appendChild(o); });
+  }
+
+  function openEdit(g) {
+    editing = g;
+    picked = null;
+    $('editTitle').textContent = '編輯 No. ' + g.id;
+    $('editFileField').hidden = true;
+    $('editFileInfo').hidden = true;
+    $('editSave').textContent = '儲存';
+    fillEdit(g);
+    $('editDlg').showModal();
+  }
+
+  function openAdd() {
+    editing = null;
+    picked = null;
+    $('editTitle').textContent = '直接上架檔案';
+    $('editFileField').hidden = false;
+    $('editFile').value = '';
+    $('editFileInfo').hidden = true;
+    $('editSave').textContent = '上架';
+    fillEdit({});
+    $('editDlg').showModal();
+  }
+
+  function describeFile(f, info) {
+    var text = f.name + '　' + C.formatSize(f.size);
+    if (info.hosts.length) text += '　會連到外部網站（' + info.hosts.slice(0, 4).join('、') + (info.hosts.length > 4 ? '…' : '') + '），試玩時需要網路。';
+    return text;
+  }
+
+  // ───────── 班級與代碼 ─────────
+
+  function randomByte() {
+    var b = new Uint8Array(1);
+    crypto.getRandomValues(b);
+    return b[0];
+  }
+
+  function takenCodes() {
+    var t = {};
+    codes.forEach(function (c) { t[c.id] = true; });
+    return t;
+  }
+
+  function newCode(len, taken) {
+    var c;
+    do { c = C.generateCode(len, randomByte); } while (taken[c]);
+    taken[c] = true;
+    return c;
+  }
+
+  // 班級代碼 6 碼；每人一組的數量多，用 8 碼比較不容易被猜中
+  function addCodes(batch, cls, mode, seats, taken) {
+    if (mode === 'class') {
+      batch.set(db.doc('codes/' + newCode(6, taken)), { classId: cls.id, cls: cls.name, kind: 'class', seat: 0 });
+    } else {
+      seats.forEach(function (n) {
+        batch.set(db.doc('codes/' + newCode(8, taken)), { classId: cls.id, cls: cls.name, kind: 'person', seat: n });
+      });
+    }
+  }
+
+  function classCodes(c) {
+    return codes.filter(function (x) { return x.classId === c.id; }).sort(function (a, b) { return a.seat - b.seat; });
+  }
+
+  async function createClass(name, mode, seats) {
+    if (classes.some(function (c) { return c.name === name; })) throw A.userError('已經有「' + name + '」這個班了。');
+    var ref = db.collection('classes').doc();
+    var batch = db.batch();
+    batch.set(ref, { name: name, mode: mode, submitOpen: true, cap: Math.max(150, seats * C.LIMITS.slots), created: A.now() });
+    batch.set(db.doc('quota/' + ref.id), { n: 0, last: '' });
+    addCodes(batch, { id: ref.id, name: name }, mode, A.range(seats).map(function (i) { return i + 1; }), takenCodes());
+    await batch.commit();
+  }
+
+  /** 把這個班的代碼全部換新（mode 不同的話順便切換驗證方式）。舊代碼立刻失效 */
+  async function resetCodes(c, mode, seats) {
+    var batch = db.batch();
+    classCodes(c).forEach(function (x) { batch.delete(db.doc('codes/' + x.id)); });
+    addCodes(batch, c, mode, seats, takenCodes());
+    if (mode !== c.mode) batch.update(db.doc('classes/' + c.id), { mode: mode });
+    await batch.commit();
+  }
+
+  async function resetOne(c, x) {
+    var batch = db.batch();
+    batch.delete(db.doc('codes/' + x.id));
+    addCodes(batch, c, 'person', [x.seat], takenCodes());
+    await batch.commit();
+  }
+
+  async function removeClass(c) {
+    var batch = db.batch();
+    classCodes(c).forEach(function (x) { batch.delete(db.doc('codes/' + x.id)); });
+    batch.delete(db.doc('classes/' + c.id));
+    batch.delete(db.doc('quota/' + c.id));
+    await batch.commit();
+  }
+
+  function submitUrl() {
+    return location.host + '/submit.html';
+  }
+
+  function printCodes(c) {
+    var area = $('printArea');
+    area.textContent = '';
+    area.appendChild(el('h2', '', c.name + '　交作品與投票代碼'));
+    var slips = el('div', 'slips');
+    classCodes(c).forEach(function (x) {
+      var s = el('div', 'slip');
+      s.appendChild(el('div', 'seat', c.name + '　' + x.seat + ' 號'));
+      s.appendChild(el('div', 'code', C.formatCode(x.id)));
+      s.appendChild(el('div', 'url', submitUrl()));
+      slips.appendChild(s);
+    });
+    area.appendChild(slips);
+    document.body.classList.add('printing');
+    window.print();
+  }
+  window.addEventListener('afterprint', function () { document.body.classList.remove('printing'); });
+
+  function renderClasses() {
+    var box = $('classes');
+    box.textContent = '';
+    classes.forEach(function (c) {
+      var mine = classCodes(c);
+      var count = subs.filter(function (s) { return s.classId === c.id; }).length;
+      var p = el('div', 'panel');
+      p.dataset.cls = c.name;
+      var head = el('div', 'toolbar');
+      head.appendChild(el('h2', 'grow', c.name));
+      head.appendChild(el('span', 'badge', MODE_TEXT[c.mode] || c.mode));
+      p.appendChild(head);
+
+      var bar = el('div', 'toolbar');
+      bar.appendChild(el('span', 'badge ' + (c.submitOpen ? 'ok' : 'warn'), c.submitOpen ? '收件開放中' : '收件已關閉'));
+      bar.appendChild(el('span', 'grow small', '已收 ' + count + ' 件（上限 ' + c.cap + ' 件）'));
+      bar.appendChild(button(c.submitOpen ? '關閉收件' : '開放收件', '', function () {
+        run(async function () {
+          await db.doc('classes/' + c.id).update({ submitOpen: !c.submitOpen });
+          await loadAll();
+          A.toast(c.name + (c.submitOpen ? ' 已關閉收件' : ' 已開放收件'));
+        });
+      }));
+      p.appendChild(bar);
+
+      if (c.mode === 'class') {
+        var line = el('p', '');
+        line.appendChild(el('span', 'code big', mine.length ? C.formatCode(mine[0].id) : '（沒有代碼）'));
+        p.appendChild(line);
+        p.appendChild(el('p', 'hint', '學生到 ' + submitUrl() + ' 輸入這組代碼就能交作品；投票時也用同一組。'));
+      } else {
+        var open = !!shown[c.id];
+        var tools = el('div', 'toolbar');
+        tools.appendChild(el('span', 'grow small', '共 ' + mine.length + ' 組代碼'));
+        tools.appendChild(button(open ? '隱藏代碼表' : '顯示代碼表', '', function () { shown[c.id] = !open; renderClasses(); }));
+        tools.appendChild(button('列印代碼表', '', function () { printCodes(c); }));
+        tools.appendChild(button('增加人數', '', function () {
+          var n = parseInt(prompt('要增加幾位學生的代碼？', '1'), 10);
+          if (!(n >= 1 && n <= 50)) return;
+          var max = mine.reduce(function (m, x) { return Math.max(m, x.seat); }, 0);
+          if (max + n > 99) { A.toast('座號最多到 99。'); return; }
+          run(async function () {
+            var batch = db.batch();
+            addCodes(batch, c, 'person', A.range(n).map(function (i) { return max + i + 1; }), takenCodes());
+            await batch.commit();
+            await loadAll();
+            A.toast('已增加 ' + n + ' 組代碼');
+          });
+        }));
+        p.appendChild(tools);
+        if (open) {
+          var wrap = el('div', 'table-wrap');
+          var table = el('table');
+          var thead = el('thead');
+          var hr = el('tr');
+          ['座號', '代碼', ''].forEach(function (t) { hr.appendChild(el('th', '', t)); });
+          thead.appendChild(hr);
+          table.appendChild(thead);
+          var tb = el('tbody');
+          mine.forEach(function (x) {
+            var tr = el('tr');
+            tr.appendChild(el('td', '', x.seat + ' 號'));
+            var td = el('td');
+            td.appendChild(el('span', 'code', C.formatCode(x.id)));
+            tr.appendChild(td);
+            var act = el('td');
+            act.appendChild(button('重設', '', function () {
+              if (!confirm('要重設 ' + c.name + ' ' + x.seat + ' 號的代碼嗎？\n\n舊代碼立刻失效。這位學生之前交的作品你仍然看得到，但學生用新代碼登入後看不到舊的狀態。')) return;
+              run(async function () { await resetOne(c, x); await loadAll(); A.toast('已重設 ' + x.seat + ' 號的代碼'); });
+            }));
+            tr.appendChild(act);
+            tb.appendChild(tr);
+          });
+          table.appendChild(tb);
+          wrap.appendChild(table);
+          p.appendChild(wrap);
+        }
+      }
+
+      var foot = el('div', 'toolbar');
+      foot.appendChild(el('span', 'grow'));
+      foot.appendChild(button(c.mode === 'class' ? '重設代碼' : '全部重設', '', function () {
+        if (!confirm('要重設 ' + c.name + ' 的' + (c.mode === 'class' ? '代碼' : '全部代碼') + '嗎？\n\n舊代碼立刻失效，學生要用新代碼才能交作品和投票。')) return;
+        var seats = c.mode === 'class' ? [] : mine.map(function (x) { return x.seat; });
+        run(async function () { await resetCodes(c, c.mode, seats); await loadAll(); A.toast(c.name + ' 的代碼已重設'); });
+      }));
+      foot.appendChild(button(c.mode === 'class' ? '改成每人一組代碼' : '改成全班共用一組', '', function () {
+        var to = c.mode === 'class' ? 'person' : 'class';
+        var seats = [];
+        if (to === 'person') {
+          var n = parseInt(prompt(c.name + ' 有幾位學生？（之後可以再增加）', '40'), 10);
+          if (!(n >= 1 && n <= 99)) return;
+          seats = A.range(n).map(function (i) { return i + 1; });
+        } else if (!confirm('要把 ' + c.name + ' 改成全班共用一組代碼嗎？\n\n目前每位學生的代碼都會失效。')) return;
+        run(async function () { await resetCodes(c, to, seats); await loadAll(); A.toast(c.name + ' 已改成' + MODE_TEXT[to]); });
+      }));
+      foot.appendChild(button('刪除班級', 'danger', function () {
+        if (!confirm('確定要刪除 ' + c.name + ' 嗎？\n\n這個班的代碼會全部失效。' + (count ? '學生已經交的 ' + count + ' 件作品不會刪除，你仍然可以審核。' : ''))) return;
+        run(async function () { await removeClass(c); await loadAll(); A.toast('已刪除 ' + c.name); });
+      }));
+      p.appendChild(foot);
+      box.appendChild(p);
+    });
+    $('classesEmpty').hidden = classes.length > 0;
+  }
+
+  // ───────── 顯示與投票 ─────────
+
+  function renderSettings() {
+    var v = C.normalizeVoting(site.voting);
+    $('mask').value = C.normalizeMask(site.mask);
+    $('sort').value = C.normalizeSort(site.sort);
+    $('voteState').textContent = v.open ? '投票開放中，同學可以在大廳投票。' : '投票目前關閉。';
+    $('voteToggle').textContent = v.open ? '關閉投票' : '開放投票';
+    $('voteMax').value = String(v.max);
+    $('publishResults').textContent = v.show ? '收回公布的結果' : '公布結果到大廳';
+    renderTally();
+  }
+
+  function renderTally() {
+    var table = $('tallyTable'), body = $('tallyBody');
+    body.textContent = '';
+    if (!lastTally) { table.hidden = true; $('tallyInfo').textContent = '還沒計票。按「重新計票」看目前票數。'; return; }
+    var online = games.filter(function (g) { return g.online !== false; });
+    online.sort(function (a, b) { return (lastTally.counts[b.id] || 0) - (lastTally.counts[a.id] || 0) || (a.id < b.id ? -1 : 1); });
+    var rank = 0, prev = null;
+    online.forEach(function (g, i) {
+      var n = lastTally.counts[g.id] || 0;
+      if (n !== prev) { rank = i + 1; prev = n; }
+      var tr = el('tr');
+      tr.appendChild(el('td', 'num', String(rank)));
+      tr.appendChild(el('td', '', g.id));
+      tr.appendChild(el('td', '', g.title));
+      tr.appendChild(el('td', '', g.cls));
+      tr.appendChild(el('td', '', g.seat + ' 號　' + g.name));
+      tr.appendChild(el('td', 'num', String(n)));
+      body.appendChild(tr);
+    });
+    table.hidden = online.length === 0;
+    $('tallyInfo').textContent = '共 ' + lastTally.voters + ' 人投票（' + fmtTime(lastTally.at) + ' 計票）。';
+  }
+
+  async function tally() {
+    var v = C.normalizeVoting(site.voting);
+    var ballots = rows(await db.collection('votes').where('round', '==', v.round).get());
+    lastTally = C.tallyVotes(ballots, v.round, site.ids);
+    lastTally.at = new Date();
+  }
+
+  async function clearVotes() {
+    var all = await db.collection('votes').get();
+    for (var i = 0; i < all.docs.length; i += 400) {
+      var batch = db.batch();
+      all.docs.slice(i, i + 400).forEach(function (d) { batch.delete(d.ref); });
+      await batch.commit();
+    }
+  }
+
+  function renderAll() {
+    renderSubs();
+    renderGames();
+    renderClasses();
+    renderSettings();
+  }
+
+  // ───────── 預覽 ─────────
+
+  function openPreview(name, url) {
+    $('previewName').textContent = name;
+    $('previewFrame').src = url;
+    $('previewDlg').showModal();
+  }
+  $('previewClose').addEventListener('click', function () { $('previewDlg').close(); });
+  // 關掉預覽時把遊戲停掉，不然聲音會繼續播
+  $('previewDlg').addEventListener('close', function () { $('previewFrame').src = 'about:blank'; });
+
+  // ───────── 事件 ─────────
+
+  Array.prototype.forEach.call(document.querySelectorAll('.tab'), function (t) {
+    t.addEventListener('click', function () {
+      Array.prototype.forEach.call(document.querySelectorAll('.tab'), function (x) {
+        var on = x === t;
+        x.setAttribute('aria-selected', on ? 'true' : 'false');
+        $('tab-' + x.dataset.tab).hidden = !on;
+      });
+    });
+  });
+
+  $('reload').addEventListener('click', function () { run(async function () { await loadAll(); A.toast('已更新'); }); });
+  $('subFilter').addEventListener('change', renderSubs);
+  $('gameFilter').addEventListener('input', renderGames);
+  $('directAdd').addEventListener('click', openAdd);
+
+  $('rejectCancel').addEventListener('click', function () { $('rejectDlg').close(); });
+  $('rejectForm').addEventListener('submit', function (e) {
+    e.preventDefault();
+    var s = rejecting, note = $('rejectNote').value.trim();
+    if (!note) { A.toast('請寫退回原因，學生才知道要改什麼。'); return; }
+    $('rejectDlg').close();
+    run(async function () { await reject(s, note); await loadAll(); A.toast('已退回《' + s.title + '》'); });
+  });
+
+  $('eMode').addEventListener('change', function () { $('eRealNote').hidden = $('eMode').value !== 'real'; });
+  $('editCancel').addEventListener('click', function () { $('editDlg').close(); });
+  $('editFile').addEventListener('change', async function () {
+    var f = $('editFile').files[0];
+    picked = null;
+    $('editFileInfo').hidden = true;
+    showErrors($('editErrs'), []);
+    if (!f) return;
+    try {
+      var r = await A.inspectFile(f);
+      picked = { file: f, bytes: r.bytes };
+      $('editFileInfo').textContent = describeFile(f, r.info);
+      $('editFileInfo').hidden = false;
+      if (!$('eTitle').value.trim()) $('eTitle').value = C.extractTitle(r.html).slice(0, C.LIMITS.title);
+      if (!$('eDesc').value.trim()) $('eDesc').value = C.extractDescription(r.html).slice(0, C.LIMITS.desc);
+    } catch (err) {
+      $('editFile').value = '';
+      showErrors($('editErrs'), [A.explain(err)]);
+    }
+  });
+  $('editForm').addEventListener('submit', function (e) {
+    e.preventDefault();
+    var fields = {
+      title: $('eTitle').value.trim(), desc: $('eDesc').value.trim(), cls: $('eCls').value.trim(),
+      seat: Number($('eSeat').value), name: $('eName').value.trim(), mode: $('eMode').value, nick: $('eNick').value.trim()
+    };
+    var errs = C.checkEntry(fields);
+    if (!editing && !picked) errs.unshift('請選擇遊戲檔');
+    showErrors($('editErrs'), errs);
+    if (errs.length) return;
+    var g = editing, file = picked;
+    $('editDlg').close();
+    run(async function () {
+      if (g) {
+        fields.updated = A.now();
+        await db.doc('games/' + g.id).update(fields);
+        // 這個作品如果是學生交的，把改過的內容也寫回學生那一份；
+        // 不然學生之後交更新版時，表單帶出的還是舊名稱，核准後會把老師改的蓋回去
+        if (g.subId) {
+          var sref = db.doc('submissions/' + g.subId);
+          var sd = await sref.get();
+          if (sd.exists && sd.data().gameId === g.id) {
+            await sref.update({ title: fields.title, desc: fields.desc, name: fields.name, mode: fields.mode, nick: fields.nick });
+          }
+        }
+        await saveSite();
+        renderAll();
+        A.toast('已儲存 No. ' + g.id);
+      } else {
+        var packed = await A.pack(file.bytes);
+        if (packed.parts.length > C.LIMITS.maxChunks) throw A.userError('檔案太大，放不進去。');
+        fields.file = file.file.name.slice(0, C.LIMITS.file);
+        var gid = await publish({ parts: packed.parts, enc: packed.enc, size: packed.size, stored: packed.stored, gameId: '', fields: fields, sub: null });
+        await loadAll();
+        A.toast('已上架 No. ' + gid + '《' + fields.title + '》');
+      }
+    });
+  });
+
+  $('replaceFile').addEventListener('change', async function () {
+    var f = $('replaceFile').files[0], g = replacing;
+    if (!f || !g) return;
+    var r;
+    try { r = await A.inspectFile(f); } catch (err) { A.toast(A.explain(err)); return; }
+    if (!confirm('要用「' + f.name + '」取代 No. ' + g.id + '《' + g.title + '》目前的檔案嗎？\n\n編號和玩家的存檔會保留。')) return;
+    run(async function () {
+      var packed = await A.pack(r.bytes);
+      if (packed.parts.length > C.LIMITS.maxChunks) throw A.userError('檔案太大，放不進去。');
+      await publish({
+        parts: packed.parts, enc: packed.enc, size: packed.size, stored: packed.stored, gameId: g.id, sub: null,
+        fields: { title: g.title, desc: g.desc, cls: g.cls, seat: g.seat, name: g.name, mode: g.mode, nick: g.nick, file: f.name.slice(0, C.LIMITS.file) }
+      });
+      await loadAll();
+      A.toast('已更新 No. ' + g.id + ' 的檔案');
+    });
+  });
+
+  $('classMode').addEventListener('change', function () { $('classSeatsField').hidden = $('classMode').value !== 'person'; });
+  $('classForm').addEventListener('submit', function (e) {
+    e.preventDefault();
+    var name = $('className').value.trim(), mode = $('classMode').value;
+    var seats = mode === 'person' ? parseInt($('classSeats').value, 10) : 0;
+    if (!name) { A.toast('請填班級名稱。'); return; }
+    if (mode === 'person' && !(seats >= 1 && seats <= 99)) { A.toast('人數請填 1 到 99。'); return; }
+    run(async function () {
+      await createClass(name, mode, seats);
+      $('className').value = '';
+      await loadAll();
+      A.toast('已新增 ' + name);
+    });
+  });
+
+  $('mask').addEventListener('change', function () {
+    var prev = C.normalizeMask(site.mask), next = $('mask').value;
+    if (next === prev) return;
+    // 往「顯示更多」的方向改要先確認，避免投票期間不小心把作者公開
+    var order = ['none', 'author', 'all'];
+    if (order.indexOf(next) < order.indexOf(prev)) {
+      var shownText = next === 'none' ? '作者與班級' : '班級';
+      if (!confirm('要從「' + MASK_TEXT[prev] + '」改成「' + MASK_TEXT[next] + '」嗎？\n\n改了之後，大廳會顯示' + shownText + '。')) { $('mask').value = prev; return; }
+    }
+    run(async function () {
+      try { await saveSite(function (s) { s.mask = next; }); } finally { renderAll(); }
+      A.toast('作者顯示已改為「' + MASK_TEXT[next] + '」');
+    });
+  });
+
+  $('sort').addEventListener('change', function () {
+    var next = $('sort').value;
+    run(async function () {
+      try { await saveSite(function (s) { s.sort = next; }); } finally { renderAll(); }
+      A.toast('大廳排序已改為「' + SORT_TEXT[next] + '」');
+    });
+  });
+
+  $('voteToggle').addEventListener('click', function () {
+    var open = !C.normalizeVoting(site.voting).open;
+    run(async function () {
+      try { await saveSite(function (s) { s.voting.open = open; }); } finally { renderSettings(); }
+      A.toast(open ? '已開放投票' : '已關閉投票');
+    });
+  });
+
+  $('voteMax').addEventListener('change', function () {
+    var max = parseInt($('voteMax').value, 10);
+    run(async function () {
+      try { await saveSite(function (s) { s.voting.max = max; }); } finally { renderSettings(); }
+      A.toast('每人可投 ' + max + ' 票');
+    });
+  });
+
+  $('voteReset').addEventListener('click', function () {
+    if (!confirm('要開始新的一輪投票嗎？\n\n目前所有的票都會清掉，已公布的結果也會收回，無法復原。')) return;
+    run(async function () {
+      var round = 'r' + Date.now().toString(36);
+      await saveSite(function (s) { s.voting.round = round; s.voting.show = false; s.voting.results = {}; s.voting.voters = 0; });
+      await clearVotes();
+      lastTally = null;
+      renderSettings();
+      A.toast('已開始新的一輪，票數歸零');
+    });
+  });
+
+  $('tally').addEventListener('click', function () {
+    run(async function () { await tally(); renderTally(); });
+  });
+
+  $('publishResults').addEventListener('click', function () {
+    var showing = C.normalizeVoting(site.voting).show;
+    if (!showing && !confirm('要把票數公布到大廳嗎？\n\n公布後，每個作品會顯示得票數，大廳也會改成依票數排序。')) return;
+    run(async function () {
+      if (showing) {
+        await saveSite(function (s) { s.voting.show = false; s.voting.results = {}; s.voting.voters = 0; });
+      } else {
+        await tally();
+        var t = lastTally;
+        await saveSite(function (s) { s.voting.show = true; s.voting.results = t.counts; s.voting.voters = t.voters; });
+      }
+      renderSettings();
+      A.toast(showing ? '已收回公布的結果' : '已公布結果到大廳');
+    });
+  });
+
+  // ───────── 登入與權限 ─────────
+
+  function gate(title, text, opts) {
+    opts = opts || {};
+    $('loading').hidden = true;
+    $('app').hidden = true;
+    $('gate').hidden = false;
+    $('gateTitle').textContent = title;
+    $('gateText').textContent = text;
+    $('gateErr').hidden = true;
+    $('login').hidden = !opts.login;
+    $('claim').hidden = !opts.claim;
+    $('gateLogout').hidden = !opts.logout;
+    $('who').hidden = true;
+  }
+
+  async function enter() {
+    $('gate').hidden = true;
+    $('loading').hidden = false;
+    $('whoText').textContent = me.email || '';
+    $('who').hidden = false;
+    await loadAll();
+    $('loading').hidden = true;
+    $('app').hidden = false;
+  }
+
+  async function check(user) {
+    me = user;
+    if (!user || user.isAnonymous) { gate('老師登入', '請用學校的 Google 帳號登入。', { login: true }); return; }
+    var owner;
+    try {
+      owner = await db.doc('config/owner').get();
+    } catch (e) {
+      gate('這個帳號不能管理', '目前登入的是 ' + (user.email || '') + '。請改用學校的 Google 帳號（@mail.tncvs.tn.edu.tw）。', { logout: true });
+      return;
+    }
+    if (!owner.exists) {
+      gate('第一次設定', '這個系統還沒有管理者。要用 ' + user.email + ' 認領嗎？認領之後，只有這個帳號（和你之後加入的老師）能審核作品與管理設定。', { claim: true, logout: true });
+      return;
+    }
+    var ok = owner.data().uid === user.uid;
+    if (!ok) {
+      var t = await db.doc('teachers/' + user.uid).get().catch(function () { return null; });
+      ok = !!(t && t.exists);
+    }
+    if (!ok) { gate('這個帳號沒有管理權限', '目前登入的是 ' + user.email + '。如果你是協同的老師，請原本的管理者把你加進名單。', { logout: true }); return; }
+    await enter();
+  }
+
+  function gateError(e) {
+    $('gateErr').textContent = A.explain(e);
+    $('gateErr').hidden = false;
+  }
+
+  $('login').addEventListener('click', async function () {
+    try {
+      var provider = new firebase.auth.GoogleAuthProvider();
+      // 先幫忙選到學校網域的帳號；真正的把關在資料庫規則，不是這裡
+      provider.setCustomParameters({ hd: 'mail.tncvs.tn.edu.tw', prompt: 'select_account' });
+      await A.auth.signInWithPopup(provider);
+    } catch (e) { gateError(e); }
+  });
+
+  $('claim').addEventListener('click', async function () {
+    try {
+      await db.doc('config/owner').set({ uid: me.uid, at: FV.serverTimestamp() });
+      await saveSite();
+      await check(me);
+      A.toast('認領完成');
+    } catch (e) {
+      gateError(e && e.code === 'permission-denied' ? A.userError('認領沒有成功：可能已經有人先認領了，請重新整理頁面。') : e);
+    }
+  });
+
+  function logout() { A.auth.signOut(); }
+  $('logout').addEventListener('click', logout);
+  $('gateLogout').addEventListener('click', logout);
+
+  A.auth.onAuthStateChanged(function (user) {
+    check(user).catch(function (e) {
+      $('loading').hidden = true;
+      gate('載入失敗', A.explain(e), { logout: !!user });
+    });
+  });
+})();

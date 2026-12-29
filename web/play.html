@@ -1,0 +1,31 @@
+<!doctype html>
+<html lang="zh-Hant">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>試玩｜遊戲大廳</title>
+<link rel="icon" href="favicon.svg" type="image/svg+xml">
+<link rel="stylesheet" href="css/play.css">
+</head>
+<body>
+<div class="bar">
+  <a class="btn back" id="back" href="index.html">← 大廳</a>
+  <span class="tag" id="previewTag" hidden>預覽（尚未上架）</span>
+  <div class="info">
+    <h1 class="title" id="title">載入中…</h1>
+    <div class="by" id="by"></div>
+  </div>
+  <button class="btn" id="restart" type="button" hidden>重新開始</button>
+  <button class="btn opt" id="full" type="button" hidden>全螢幕</button>
+</div>
+<div class="msg" id="msg"><p>載入中…</p></div>
+
+<script src="/__/firebase/13.5.1/firebase-app-compat.js"></script>
+<script src="/__/firebase/13.5.1/firebase-auth-compat.js"></script>
+<script src="/__/firebase/13.5.1/firebase-firestore-compat.js"></script>
+<script src="/__/firebase/init.js?useEmulator=true"></script>
+<script src="js/core.js"></script>
+<script src="js/fb.js"></script>
+<script src="js/play.js"></script>
+</body>
+</html>

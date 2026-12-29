@@ -1,0 +1,99 @@
+<!doctype html>
+<html lang="zh-Hant">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>交作品｜遊戲大廳</title>
+<meta name="robots" content="noindex">
+<link rel="icon" href="favicon.svg" type="image/svg+xml">
+<link rel="stylesheet" href="css/site.css">
+</head>
+<body>
+<header class="narrow-page">
+  <h1>交作品</h1>
+  <p class="sub">把在 AI Studio 做好的遊戲交上來，老師看過之後會放到大廳。</p>
+  <p class="links"><a class="btn" href="index.html">← 回大廳</a></p>
+</header>
+
+<main class="narrow-page">
+  <p class="sub" id="loading">載入中…</p>
+
+  <section class="panel" id="gate" hidden>
+    <h2>輸入代碼</h2>
+    <form id="joinForm">
+      <label class="field"><span>老師給的代碼</span>
+        <input type="text" id="code" autocomplete="off" autocapitalize="characters" spellcheck="false" maxlength="20">
+      </label>
+      <p class="err" id="joinErr" hidden></p>
+      <button class="btn primary" type="submit" id="joinBtn">進入</button>
+    </form>
+  </section>
+
+  <section id="app" hidden>
+    <div class="panel">
+      <div class="toolbar">
+        <span class="grow" id="who"></span>
+        <button class="btn small" type="button" id="leave">換代碼</button>
+      </div>
+      <p class="note warn" id="closedNote" hidden>目前沒有開放收件。已經交的作品仍然可以在這裡看狀態。</p>
+      <h2>我的作品</h2>
+      <ul class="list" id="mine"></ul>
+      <p class="sub" id="mineEmpty" hidden>還沒有交過作品。</p>
+      <p class="hint" id="deviceHint" hidden>用班級代碼交的作品，只有在同一台裝置、同一個瀏覽器才看得到狀態。換了裝置請直接問老師。</p>
+    </div>
+
+    <div class="panel" id="formPanel" hidden>
+      <h2 id="formTitle">交新作品</h2>
+      <form id="subForm" novalidate>
+        <label class="field"><span>遊戲檔（從 AI Studio 下載的 .html 檔，最大 5 MB）</span>
+          <input type="file" id="file" accept=".html,.htm,text/html">
+        </label>
+        <p class="hint" id="fileInfo" hidden></p>
+
+        <div class="row">
+          <label class="field narrow"><span>座號</span>
+            <input type="number" id="seat" min="1" max="99" inputmode="numeric">
+          </label>
+          <label class="field"><span>姓名（只有老師看得到）</span>
+            <input type="text" id="name" maxlength="20" autocomplete="off">
+          </label>
+        </div>
+
+        <div class="field"><span>大廳上要顯示的名字</span></div>
+        <div class="radio">
+          <label><input type="radio" name="mode" value="nick" checked> 暱稱</label>
+          <label><input type="radio" name="mode" value="real"> 本名</label>
+        </div>
+        <label class="field" id="nickField"><span>暱稱</span>
+          <input type="text" id="nick" maxlength="20" autocomplete="off">
+        </label>
+        <p class="note warn" id="realNote" hidden>選「本名」的話，你的姓名會顯示在公開的網站上，任何人都看得到。不確定就選暱稱。</p>
+
+        <label class="field"><span>遊戲名稱</span>
+          <input type="text" id="title" maxlength="60" autocomplete="off">
+        </label>
+        <label class="field"><span>簡介（可不填，最多 200 字）</span>
+          <textarea id="desc" maxlength="200"></textarea>
+        </label>
+
+        <div id="errs"></div>
+        <div class="progress" id="bar" hidden><div id="barIn"></div></div>
+        <p class="hint" id="barText" hidden></p>
+        <div class="dlg-acts">
+          <button class="btn" type="button" id="cancelEdit" hidden>取消</button>
+          <button class="btn primary" type="submit" id="send">送出</button>
+        </div>
+      </form>
+    </div>
+  </section>
+</main>
+
+<script src="/__/firebase/13.5.1/firebase-app-compat.js"></script>
+<script src="/__/firebase/13.5.1/firebase-auth-compat.js"></script>
+<script src="/__/firebase/13.5.1/firebase-firestore-compat.js"></script>
+<script src="/__/firebase/init.js?useEmulator=true"></script>
+<script src="js/core.js"></script>
+<script src="js/fb.js"></script>
+<script src="js/submit.js"></script>
+</body>
+</html>

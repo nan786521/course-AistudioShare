@@ -1,0 +1,13 @@
+{
+  "name": "gamelevelup-tests",
+  "private": true,
+  "type": "module",
+  "description": "遊戲大廳線上版的測試：資料庫安全規則（在本機模擬器上跑，不會碰到正式資料）",
+  "scripts": {
+    "test:rules": "firebase emulators:exec --only firestore --project demo-gamelevelup \"node --test tests/rules.test.mjs\""
+  },
+  "devDependencies": {
+    "@firebase/rules-unit-testing": "^6.0.0",
+    "firebase": "^13.5.1"
+  }
+}
