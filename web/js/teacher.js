@@ -70,6 +70,19 @@
   }
 
   // ───────── 讀取與儲存 ─────────
+  //
+  // 免費方案一天只能讀 5 萬筆資料。全部重讀一遍（loadAll）要讀「作品數＋交件數＋代碼數」那麼多筆，
+  // 所以只在開啟這一頁和按「重新整理」時做；平常每做完一個動作，只重讀有變動的那幾筆
+  // （saveSite、refreshSubs、refreshClass），讀取筆數才不會跟著作品越積越多。
+
+  function byName(a, b) { return a.name.localeCompare(b.name, 'zh-Hant'); }
+
+  function withId(d) {
+    if (!d.exists) return null;
+    var v = d.data();
+    v.id = d.id;
+    return v;
+  }
 
   async function loadAll() {
     var r = await Promise.all([
@@ -79,12 +92,53 @@
     site = r[0];
     games = rows(r[1]);
     subs = rows(r[2]);
-    classes = rows(r[3]).sort(function (a, b) { return a.name.localeCompare(b.name, 'zh-Hant'); });
+    classes = rows(r[3]).sort(byName);
     codes = rows(r[4]);
     quota = {};
     rows(r[5]).forEach(function (q) { quota[q.id] = q.n || 0; });
     await fixQuota();
+    // 公開清單平常只更新有變動的那一筆，這裡趁全部作品都讀進來了對一次帳：
+    // 和實際的作品不一致（例如上次做到一半就關掉分頁）就整份重算
+    if (!C.sameGames(site, C.buildSite(site, games, ''))) await saveSite(null, null, games);
     renderAll();
+  }
+
+  /**
+   * 只重讀有變動的交件：ids 指定的那幾筆，加上所有「等待審核」的
+   * （學生隨時會交新的進來，老師做完一個動作就該看到）。
+   * 已經處理過的舊交件不會自己變，不用重讀。
+   */
+  async function refreshSubs(ids) {
+    ids = (ids || []).filter(Boolean);
+    var r = await Promise.all([db.collection('submissions').where('status', '==', 'pending').get()]
+      .concat(ids.map(function (id) { return db.doc('submissions/' + id).get(); })));
+    var fresh = {};     // 編號 → 最新的內容；已經不存在的是 null
+    rows(r[0]).forEach(function (s) { fresh[s.id] = s; });
+    r.slice(1).forEach(function (d) { fresh[d.id] = withId(d); });
+    // 畫面上還在等審核、這次卻沒查到的：學生正在重新上傳，或已經在別的地方被處理掉，個別確認
+    var gone = subs.filter(function (s) { return s.status === 'pending' && !(s.id in fresh); });
+    var again = await Promise.all(gone.map(function (s) { return db.doc('submissions/' + s.id).get(); }));
+    again.forEach(function (d) { fresh[d.id] = withId(d); });
+    subs = subs.filter(function (s) { return !(s.id in fresh); });
+    Object.keys(fresh).forEach(function (id) { if (fresh[id]) subs.push(fresh[id]); });
+  }
+
+  /** 只重讀一個班；withCodes 是 true 的話連它的代碼一起。其他班不動 */
+  async function refreshClass(id, withCodes) {
+    var r = await Promise.all([
+      db.doc('classes/' + id).get(),
+      withCodes ? db.collection('codes').where('classId', '==', id).get() : null
+    ]);
+    var c = withId(r[0]);
+    classes = classes.filter(function (x) { return x.id !== id; });
+    if (c) {
+      classes.push(c);
+      classes.sort(byName);
+      if (quota[id] == null) quota[id] = 0;
+    } else {
+      delete quota[id];
+    }
+    if (r[1]) codes = codes.filter(function (x) { return x.classId !== id; }).concat(rows(r[1]));
   }
 
   // 收件計數如果和實際件數不一樣（例如學生上傳到一半失敗），以實際件數為準
@@ -101,21 +155,56 @@
   }
 
   /**
-   * 重新產生公開清單（大廳讀的那一份）。
-   * 每次都先從資料庫重讀作品，再套用設定寫回去，這樣兩台電腦同時操作也不會把對方的變更蓋掉。
+   * 更新公開清單（大廳讀的那一份）。
+   *
+   * touched 是這次有變動的作品編號：只重讀這幾個作品，把它們在清單裡的那一筆換掉，其他的照舊。
+   * 讀和寫在同一筆交易裡，所以兩台電腦同時操作不同的作品，也不會把對方的變更蓋掉。
    * change 可以修改設定（遮蔽、排序、投票）。
+   *
+   * 只有兩種情況要讀全部的作品來整份重算：改了遮蔽方式（每一筆都要重算，
+   * 而且清單裡沒有被遮掉的作者與班級），或是公開清單還不存在。
+   * 呼叫的人手上已經有剛讀回來的全部作品時，可以用 known 直接給，省掉重讀。
    */
-  async function saveSite(change) {
-    games = rows(await db.collection('games').get());
-    await db.runTransaction(async function (tx) {
-      var ref = db.doc('config/site');
-      var cur = await tx.get(ref);
-      var s = cur.exists ? cur.data() : {};
-      var next = { mask: s.mask, sort: s.sort, voting: Object.assign({}, s.voting) };
-      if (change) change(next);
-      site = C.buildSite(next, games, A.now());
-      tx.set(ref, site);
-    });
+  async function saveSite(change, touched, known) {
+    var ids = touched || [];
+    var all = known || null;
+    var built, fresh;
+    for (;;) {
+      var needAll = false;
+      await db.runTransaction(async function (tx) {
+        needAll = false;
+        built = null;
+        fresh = [];
+        var ref = db.doc('config/site');
+        var cur = await tx.get(ref);
+        var s = cur.exists ? cur.data() : null;
+        var next = { mask: s ? s.mask : undefined, sort: s ? s.sort : undefined, voting: Object.assign({}, s ? s.voting : null) };
+        if (change) change(next);
+        if (all) {
+          built = C.buildSite(next, all, A.now());
+        } else if (!s || C.normalizeMask(next.mask) !== C.normalizeMask(s.mask)) {
+          needAll = true;     // 交易裡不能查整個集合，先退出去讀完再來一次
+          return;
+        } else {
+          for (var i = 0; i < ids.length; i++) {
+            fresh.push({ id: ids[i], game: withId(await tx.get(db.doc('games/' + ids[i]))) });
+          }
+          built = C.patchSite(s, next, fresh, A.now());
+        }
+        tx.set(ref, built);
+      });
+      if (!needAll) break;
+      all = rows(await db.collection('games').get());
+    }
+    site = built;
+    if (all) {
+      games = all;
+    } else {
+      fresh.forEach(function (c) {
+        games = games.filter(function (g) { return g.id !== c.id; });
+        if (c.game) games.push(c.game);
+      });
+    }
   }
 
   async function readStored(path, ids) {
@@ -184,7 +273,7 @@
       await Promise.all(written.map(function (i) { return chunk(rev, i).delete().catch(function () {}); }));
       throw e;
     }
-    await saveSite();
+    await saveSite(null, [gid]);
     if (old) {
       try { await sweepChunks(gid, rev); } catch (e) {
         throw A.userError('No. ' + gid + ' 已經換成新內容，但舊內容沒有清乾淨。請按「重新整理」，再對它按一次「下架」和「重新上架」。');
@@ -272,7 +361,7 @@
       acts.appendChild(button('刪除', 'danger', function () {
         var extra = s.status === 'approved' ? '\n\n已經上架的 No. ' + s.gameId + ' 不會受影響，要下架請到「已上架作品」。' : '';
         if (!confirm('確定要刪除 ' + s.cls + ' ' + s.seat + ' 號交的《' + s.title + '》嗎？\n\n學生那邊也會看不到這一筆，要重新交。' + extra)) return;
-        run(async function () { await removeSub(s); await loadAll(); A.toast('已刪除'); });
+        run(async function () { await removeSub(s); await refreshSubs([s.id]); renderAll(); A.toast('已刪除'); });
       }));
       li.appendChild(acts);
       ul.appendChild(li);
@@ -287,7 +376,8 @@
     var snap = await db.doc('submissions/' + sub.id).get();
     var s = snap.exists ? snap.data() : null;
     if (!s || s.status !== 'pending' || s.rev !== sub.rev) {
-      await loadAll();
+      await refreshSubs([sub.id]);
+      renderAll();
       throw A.userError('這份作品剛剛有變動（學生重新上傳，或已經被處理），清單已更新，請再看一次。');
     }
     // 學生可以在老師預覽之後重新上傳。核准的那一版如果不是看過的那一版，要先講清楚
@@ -312,7 +402,8 @@
       fields: { title: s.title, desc: s.desc, cls: s.cls, seat: s.seat, name: s.name, mode: s.mode, nick: s.nick, file: s.file },
       sub: { id: sub.id, rev: s.rev }
     });
-    await loadAll();
+    await refreshSubs([sub.id]);
+    renderAll();
     A.toast('已上架 No. ' + gid + '《' + s.title + '》');
   }
 
@@ -335,12 +426,15 @@
   }
 
   async function removeSub(s) {
-    var cs = await db.collection('submissions/' + s.id + '/chunks').get();
+    // 收件計數當場讀：學生隨時在交，畫面上記的數字不一定是最新的
+    var r = await Promise.all([db.collection('submissions/' + s.id + '/chunks').get(), db.doc('quota/' + s.classId).get()]);
+    var n = r[1].exists ? (r[1].data().n || 0) : 0;
     var batch = db.batch();
-    cs.docs.forEach(function (d) { batch.delete(d.ref); });
+    r[0].docs.forEach(function (d) { batch.delete(d.ref); });
     batch.delete(db.doc('submissions/' + s.id));
-    if (quota[s.classId] != null && quota[s.classId] > 0) batch.update(db.doc('quota/' + s.classId), { n: FV.increment(-1) });
+    if (n > 0) batch.update(db.doc('quota/' + s.classId), { n: FV.increment(-1) });
     await batch.commit();
+    if (n > 0) quota[s.classId] = n - 1;
   }
 
   // ───────── 已上架作品 ─────────
@@ -374,7 +468,7 @@
       }));
       acts.appendChild(button('刪除', 'danger', function () {
         if (!confirm('確定要刪除 No. ' + g.id + '《' + g.title + '》嗎？\n\n大廳會移除這個作品，遊戲內容也會刪掉，無法復原。\n只是暫時不想公開的話，請改用「下架」。')) return;
-        run(async function () { await removeGame(g); await loadAll(); A.toast('已刪除 No. ' + g.id); });
+        run(async function () { await removeGame(g); await refreshSubs([g.subId]); renderAll(); A.toast('已刪除 No. ' + g.id); });
       }));
       li.appendChild(acts);
       ul.appendChild(li);
@@ -392,7 +486,7 @@
     batch.update(db.doc('games/' + g.id), { online: online, updated: A.now() });
     A.range(g.chunks).forEach(function (i) { batch.update(db.doc('games/' + g.id + '/chunks/' + g.rev + '_' + i), { pub: online }); });
     await batch.commit();
-    await saveSite();
+    await saveSite(null, [g.id]);
   }
 
   async function removeGame(g) {
@@ -408,7 +502,7 @@
         : { gameId: '' });
     }
     await batch.commit();
-    await saveSite();
+    await saveSite(null, [g.id]);
   }
 
   // 編輯作品資料／直接上架，共用同一個對話框
@@ -504,6 +598,7 @@
     batch.set(db.doc('quota/' + ref.id), { n: 0, last: '' });
     addCodes(batch, { id: ref.id, name: name }, mode, A.range(seats).map(function (i) { return i + 1; }), takenCodes());
     await batch.commit();
+    return ref.id;
   }
 
   /** 把這個班的代碼全部換新（mode 不同的話順便切換驗證方式）。舊代碼立刻失效 */
@@ -571,7 +666,8 @@
       bar.appendChild(button(c.submitOpen ? '關閉收件' : '開放收件', '', function () {
         run(async function () {
           await db.doc('classes/' + c.id).update({ submitOpen: !c.submitOpen });
-          await loadAll();
+          await refreshClass(c.id, false);
+          renderAll();
           A.toast(c.name + (c.submitOpen ? ' 已關閉收件' : ' 已開放收件'));
         });
       }));
@@ -597,7 +693,8 @@
             var batch = db.batch();
             addCodes(batch, c, 'person', A.range(n).map(function (i) { return max + i + 1; }), takenCodes());
             await batch.commit();
-            await loadAll();
+            await refreshClass(c.id, true);
+            renderAll();
             A.toast('已增加 ' + n + ' 組代碼');
           });
         }));
@@ -620,7 +717,7 @@
             var act = el('td');
             act.appendChild(button('重設', '', function () {
               if (!confirm('要重設 ' + c.name + ' ' + x.seat + ' 號的代碼嗎？\n\n舊代碼立刻失效。這位學生之前交的作品和投的票都還在，用新代碼登入就看得到。')) return;
-              run(async function () { await resetOne(c, x); await loadAll(); A.toast('已重設 ' + x.seat + ' 號的代碼'); });
+              run(async function () { await resetOne(c, x); await refreshClass(c.id, true); renderAll(); A.toast('已重設 ' + x.seat + ' 號的代碼'); });
             }));
             tr.appendChild(act);
             tb.appendChild(tr);
@@ -636,7 +733,7 @@
       foot.appendChild(button(c.mode === 'class' ? '重設代碼' : '全部重設', '', function () {
         if (!confirm('要重設 ' + c.name + ' 的' + (c.mode === 'class' ? '代碼' : '全部代碼') + '嗎？\n\n舊代碼立刻失效，學生要用新代碼才能交作品和投票。')) return;
         var seats = c.mode === 'class' ? [] : mine.map(function (x) { return x.seat; });
-        run(async function () { await resetCodes(c, c.mode, seats); await loadAll(); A.toast(c.name + ' 的代碼已重設'); });
+        run(async function () { await resetCodes(c, c.mode, seats); await refreshClass(c.id, true); renderAll(); A.toast(c.name + ' 的代碼已重設'); });
       }));
       foot.appendChild(button(c.mode === 'class' ? '改成每人一組代碼' : '改成全班共用一組', '', function () {
         var to = c.mode === 'class' ? 'person' : 'class';
@@ -646,11 +743,11 @@
           if (!(n >= 1 && n <= 99)) return;
           seats = A.range(n).map(function (i) { return i + 1; });
         } else if (!confirm('要把 ' + c.name + ' 改成全班共用一組代碼嗎？\n\n目前每位學生的代碼都會失效。')) return;
-        run(async function () { await resetCodes(c, to, seats); await loadAll(); A.toast(c.name + ' 已改成' + MODE_TEXT[to]); });
+        run(async function () { await resetCodes(c, to, seats); await refreshClass(c.id, true); renderAll(); A.toast(c.name + ' 已改成' + MODE_TEXT[to]); });
       }));
       foot.appendChild(button('刪除班級', 'danger', function () {
         if (!confirm('確定要刪除 ' + c.name + ' 嗎？\n\n這個班的代碼會全部失效。' + (count ? '學生已經交的 ' + count + ' 件作品不會刪除，你仍然可以審核。' : ''))) return;
-        run(async function () { await removeClass(c); await loadAll(); A.toast('已刪除 ' + c.name); });
+        run(async function () { await removeClass(c); await refreshClass(c.id, true); renderAll(); A.toast('已刪除 ' + c.name); });
       }));
       p.appendChild(foot);
       box.appendChild(p);
@@ -751,7 +848,7 @@
     var s = rejecting, note = $('rejectNote').value.trim();
     if (!note) { A.toast('請寫退回原因，學生才知道要改什麼。'); return; }
     $('rejectDlg').close();
-    run(async function () { await reject(s, note); await loadAll(); A.toast('已退回《' + s.title + '》'); });
+    run(async function () { await reject(s, note); await refreshSubs([s.id]); renderAll(); A.toast('已退回《' + s.title + '》'); });
   });
 
   $('eMode').addEventListener('change', function () { $('eRealNote').hidden = $('eMode').value !== 'real'; });
@@ -799,7 +896,8 @@
             await sref.update({ title: fields.title, desc: fields.desc, name: fields.name, mode: fields.mode, nick: fields.nick });
           }
         }
-        await saveSite();
+        await saveSite(null, [g.id]);
+        await refreshSubs([g.subId]);
         renderAll();
         A.toast('已儲存 No. ' + g.id);
       } else {
@@ -808,7 +906,7 @@
         if (packed.parts.length > C.LIMITS.maxChunks) throw A.userError('檔案太大，放不進去。');
         fields.file = file.file.name.slice(0, C.LIMITS.file);
         var gid = await publish({ parts: packed.parts, enc: packed.enc, size: packed.size, stored: packed.stored, gameId: '', fields: fields, sub: null });
-        await loadAll();
+        renderAll();
         A.toast('已上架 No. ' + gid + '《' + fields.title + '》');
       }
     });
@@ -828,7 +926,7 @@
         parts: packed.parts, enc: packed.enc, size: packed.size, stored: packed.stored, gameId: g.id, sub: null,
         fields: { title: g.title, desc: g.desc, cls: g.cls, seat: g.seat, name: g.name, mode: g.mode, nick: g.nick, file: f.name.slice(0, C.LIMITS.file) }
       });
-      await loadAll();
+      renderAll();
       A.toast('已更新 No. ' + g.id + ' 的檔案');
     });
   });
@@ -841,9 +939,10 @@
     if (!name) { A.toast('請填班級名稱。'); return; }
     if (mode === 'person' && !(seats >= 1 && seats <= 99)) { A.toast('人數請填 1 到 99。'); return; }
     run(async function () {
-      await createClass(name, mode, seats);
+      var id = await createClass(name, mode, seats);
       $('className').value = '';
-      await loadAll();
+      await refreshClass(id, true);
+      renderAll();
       A.toast('已新增 ' + name);
     });
   });

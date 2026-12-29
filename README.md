@@ -81,12 +81,17 @@ firebase emulators:exec --only firestore --project demo-gamelevelup "node --test
 firebase emulators:start --only auth,firestore,hosting --project demo-gamelevelup
 python tests/e2e.py
 python tests/dialogs.py
+python tests/reads.py
 ```
 
 測試一律用 `demo-gamelevelup` 這個假專案在本機模擬器上跑，不會碰到正式資料。
 
 `dialogs.py` 另外放，是因為自動化工具接著的時候，隔離區裡的作品一跳出真的對話框，Edge 會整個當掉
 （不接自動化工具則正常）。它先用自動化工具上架測試作品，中斷連線後再只看分頁清單來判定。
+
+`reads.py` 量老師頁每個動作讀了幾筆資料。免費方案一天只能讀 5 萬筆，所以老師頁平常只重讀有變動的那幾筆
+（`teacher.js` 的 `saveSite`、`refreshSubs`、`refreshClass`），全部重讀只在開啟頁面和按「重新整理」時做。
+這個測試先放進一批舊資料，確認讀取筆數不會跟著舊資料的數量成長。改老師頁時不要再加回「做完就全部重讀」。
 
 測試檔裡的「壞東西」（挖礦程式的名稱、像金鑰的字串）都是拆開寫的，
 完整寫出來會被防毒軟體當成真的而刪掉檔案，也會被 GitHub 的金鑰掃描擋下。

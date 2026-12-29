@@ -94,6 +94,64 @@ test('公開清單：投票設定與公布的票數', () => {
   assert.equal(hidden.voting.voters, 0);
 });
 
+test('公開清單：只換掉有變動的那幾筆，結果和整份重算一樣', () => {
+  const full = (g) => Object.assign({ desc: '', size: 5, chunks: 1, enc: 'raw', rev: 1, added: 'a', updated: 'u' }, g);
+  const base = GAMES.map(full);
+  const added = full({ id: '004', title: '丁', cls: '資一丙', seat: 1, name: '張小花', mode: 'real', nick: '', online: true });
+  const steps = [
+    { name: '新上架一個', games: base.concat([added]), changes: [{ id: '004', game: added }] },
+    { name: '改名', games: base.map((g) => g.id === '001' ? Object.assign({}, g, { title: '甲改', updated: 'u2' }) : g) },
+    { name: '下架', games: base.map((g) => g.id === '002' ? Object.assign({}, g, { online: false }) : g) },
+    { name: '刪除', games: base.filter((g) => g.id !== '001'), changes: [{ id: '001', game: null }] },
+    { name: '把下架的重新上架', games: base.map((g) => g.id === '003' ? Object.assign({}, g, { online: true }) : g) },
+    { name: '一次動兩個', games: base.filter((g) => g.id !== '002').concat([added]), changes: [{ id: '002', game: null }, { id: '004', game: added }] },
+    { name: '只改設定', games: base, changes: [] },
+  ];
+  for (const mask of ['none', 'author', 'all']) {
+    const settings = { mask, sort: 'title', voting: { open: true, round: 'r2', max: 5, show: true, results: { '001': 3, '002': 1 }, voters: 4 } };
+    const before = C.buildSite(settings, base, 't0');
+    for (const step of steps) {
+      // 沒有另外指定的話，變動的就是內容和原本不一樣的那一個
+      const changes = step.changes || step.games.filter((g, i) => g !== base[i]).map((g) => ({ id: g.id, game: g }));
+      assert.deepEqual(C.patchSite(before, settings, changes, 't1'), C.buildSite(settings, step.games, 't1'), mask + '：' + step.name);
+    }
+  }
+  // 下架的作品，公布的票數也要跟著拿掉
+  const voted = { voting: { show: true, results: { '001': 3, '002': 1 }, voters: 4 } };
+  const off = C.patchSite(C.buildSite(voted, base), voted, [{ id: '002', game: Object.assign({}, base[0], { online: false }) }]);
+  assert.deepEqual(off.voting.results, { '001': 3 });
+  // 還沒有公開清單時
+  assert.deepEqual(C.patchSite(null, {}, [{ id: '004', game: added }], 't').ids, ['004']);
+  assert.deepEqual(C.patchSite(undefined, {}, [], 't').games, []);
+});
+
+test('公開清單：換掉一筆時，新的那一筆一樣不含姓名座號，遮蔽方式也照套', () => {
+  const g = { id: '009', title: '新的', cls: '資一丁', seat: 7, name: '李大同', mode: 'nick', nick: '大同', online: true };
+  const open = C.patchSite(C.buildSite({}, GAMES), {}, [{ id: '009', game: g }]);
+  assert.equal(open.games.find((x) => x.id === '009').author, '大同');
+  assert.ok(!JSON.stringify(open).includes('李大同') && !JSON.stringify(open).includes('seat'));
+  const masked = C.patchSite(C.buildSite({ mask: 'all' }, GAMES), { mask: 'all' }, [{ id: '009', game: g }]);
+  assert.ok(!JSON.stringify(masked).includes('大同') && !JSON.stringify(masked).includes('資一'));
+  // 改成遮得更多：留下來的舊資料也要一起遮掉，不能只處理有變動的那一筆
+  const tighter = C.patchSite(C.buildSite({}, GAMES), { mask: 'all' }, []);
+  assert.deepEqual(tighter.games.map((x) => [x.author, x.cls]), [['', ''], ['', '']]);
+  assert.deepEqual(C.patchSite(C.buildSite({}, GAMES), { mask: 'author' }, []).games.map((x) => [x.author, x.cls]), [['', '資一乙'], ['', '資一甲']]);
+  // 清單裡多出來的欄位不會被原封不動帶到新的清單
+  const dirty = C.buildSite({}, GAMES);
+  dirty.games[0].name = '王小明';
+  assert.ok(!JSON.stringify(C.patchSite(dirty, {}, [])).includes('王小明'));
+});
+
+test('公開清單：比對兩份清單列出的作品是不是一樣', () => {
+  const a = C.buildSite({}, GAMES, 't1');
+  assert.ok(C.sameGames(a, C.buildSite({ sort: 'title', voting: { open: true } }, GAMES, 't2')), '設定和更新時間不同不算');
+  assert.ok(!C.sameGames(a, C.buildSite({}, GAMES.slice(0, 1))), '少一個');
+  assert.ok(!C.sameGames(a, C.buildSite({}, GAMES.map((g) => g.id === '001' ? Object.assign({}, g, { title: '改' }) : g))), '名稱不同');
+  assert.ok(!C.sameGames(a, C.buildSite({ mask: 'author' }, GAMES)), '遮蔽方式不同，作者欄就不同');
+  assert.ok(!C.sameGames(a, C.buildSite({}, GAMES.map((g) => Object.assign({}, g, { online: true })))), '多一個');
+  assert.ok(C.sameGames(null, { games: [] }) && C.sameGames({}, undefined));
+});
+
 test('排序：亂數每個種子不同但固定，依名稱照筆畫，公布結果時依票數', () => {
   const list = Array.from({ length: 12 }, (_, i) => ({ id: C.padId(i + 1), title: '作品' + i }));
   const order = (seed, site = {}) => C.sortGames(list, site, seed).map((g) => g.id).join(',');

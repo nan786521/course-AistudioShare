@@ -268,9 +268,28 @@
   function buildSite(settings, games, updated) {
     settings = settings || {};
     var mask = normalizeMask(settings.mask);
-    var online = (games || []).filter(function (g) { return g.online !== false; })
-      .sort(function (a, b) { return a.id < b.id ? -1 : a.id > b.id ? 1 : 0; });
-    var ids = online.map(function (g) { return g.id; });
+    var online = (games || []).filter(function (g) { return g.online !== false; });
+    return assembleSite(settings, online.map(function (g) { return siteEntry(g, mask); }), updated);
+  }
+
+  /** 公開清單裡的一筆：從作品的完整資料挑出可以公開的欄位，作者與班級照遮蔽方式處理 */
+  function siteEntry(g, mask) {
+    return {
+      id: g.id, title: g.title || '', desc: g.desc || '',
+      cls: mask === 'all' ? '' : (g.cls || ''),
+      author: mask === 'none' ? displayAuthor(g) : '',
+      size: g.size || 0, chunks: g.chunks || 0, enc: g.enc || 'raw', rev: g.rev || 1,
+      added: g.added || '', updated: g.updated || ''
+    };
+  }
+
+  var ENTRY_KEYS = ['id', 'title', 'desc', 'cls', 'author', 'size', 'chunks', 'enc', 'rev', 'added', 'updated'];
+
+  /** 把設定和一筆一筆的作品組成公開清單 */
+  function assembleSite(settings, entries, updated) {
+    settings = settings || {};
+    entries = entries.slice().sort(function (a, b) { return a.id < b.id ? -1 : a.id > b.id ? 1 : 0; });
+    var ids = entries.map(function (e) { return e.id; });
     var voting = normalizeVoting(settings.voting);
     // 已下架的作品不留在公布的票數裡
     var results = {};
@@ -279,20 +298,53 @@
     return {
       v: 1,
       updated: updated || '',
-      mask: mask,
+      mask: normalizeMask(settings.mask),
       sort: normalizeSort(settings.sort),
       voting: voting,
       ids: ids,
-      games: online.map(function (g) {
-        return {
-          id: g.id, title: g.title || '', desc: g.desc || '',
-          cls: mask === 'all' ? '' : (g.cls || ''),
-          author: mask === 'none' ? displayAuthor(g) : '',
-          size: g.size || 0, chunks: g.chunks || 0, enc: g.enc || 'raw', rev: g.rev || 1,
-          added: g.added || '', updated: g.updated || ''
-        };
-      })
+      games: entries
     };
+  }
+
+  /**
+   * 只換掉公開清單裡有變動的那幾筆，其他的照舊。
+   * 老師每做一個動作都要更新公開清單；如果每次都把所有作品重讀一遍再整份重算，
+   * 作品一多，光是讀取次數就會把免費額度用完。所以改成只重讀有變動的作品，用這個函式把它那一筆換掉。
+   *
+   * current 是目前的公開清單，changes 是 [{ id, game }]：game 是那個作品最新的完整資料，
+   * 作品已經刪掉就給 null（已下架的作品也會從清單拿掉）。
+   * 留下來的舊資料一樣會照遮蔽方式處理，所以改成「遮得更多」可以用這個函式；
+   * 改成「遮得更少」不行，因為清單裡本來就沒有被遮掉的作者與班級，那時要用 buildSite 整份重算。
+   */
+  function patchSite(current, settings, changes, updated) {
+    settings = settings || {};
+    var mask = normalizeMask(settings.mask);
+    var byId = {};
+    ((current && current.games) || []).forEach(function (e) {
+      if (!e || !e.id) return;
+      var kept = {};
+      ENTRY_KEYS.forEach(function (k) { kept[k] = e[k]; });
+      if (mask === 'all') kept.cls = '';
+      if (mask !== 'none') kept.author = '';
+      byId[e.id] = kept;
+    });
+    (changes || []).forEach(function (c) {
+      if (c.game && c.game.online !== false) byId[c.id] = siteEntry(c.game, mask);
+      else delete byId[c.id];
+    });
+    return assembleSite(settings, Object.keys(byId).map(function (id) { return byId[id]; }), updated);
+  }
+
+  /** 兩份公開清單列出的作品是不是一模一樣（只比作品，不比設定和更新時間） */
+  function sameGames(a, b) {
+    var x = (a && a.games) || [], y = (b && b.games) || [];
+    if (x.length !== y.length) return false;
+    for (var i = 0; i < x.length; i++) {
+      for (var j = 0; j < ENTRY_KEYS.length; j++) {
+        if (x[i][ENTRY_KEYS[j]] !== y[i][ENTRY_KEYS[j]]) return false;
+      }
+    }
+    return true;
   }
 
   /** 把「種子＋編號」攪成一個數字，當亂數排序的依據；同一個種子算出來的順序固定 */
@@ -619,6 +671,8 @@
     normalizeVoting: normalizeVoting,
     checkEntry: checkEntry,
     buildSite: buildSite,
+    patchSite: patchSite,
+    sameGames: sameGames,
     mix: mix,
     hueOf: hueOf,
     sortGames: sortGames,
