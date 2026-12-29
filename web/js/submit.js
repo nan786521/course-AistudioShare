@@ -8,8 +8,10 @@
   var open = false;         // 這個班有沒有開放收件
   var mine = [];            // 我交過的作品
   var editing = null;       // 正在重新上傳哪一份（null 代表交新的）
-  var picked = null;        // 選好的檔案：{ file, bytes, html, info }
+  var picked = null;        // 選好、而且通過自動檢查的檔案：{ file, bytes }
   var busy = false;
+  var checking = false;     // 選好的檔案還在自動檢查
+  var checkSeq = 0;         // 檢查到一半又換檔案時，用來認出哪一次的結果已經過期
 
   var STATUS = {
     uploading: ['上傳未完成', 'warn'],
@@ -24,6 +26,23 @@
   }
   function remember(v) {
     try { localStorage.setItem('arcade:me', JSON.stringify(v)); } catch (e) {}
+  }
+  function forget() {
+    try { localStorage.removeItem('arcade:me'); } catch (e) {}
+  }
+
+  // 上傳中、或檔案還在檢查時，不能按送出
+  function syncSend() {
+    $('send').disabled = busy || checking;
+  }
+
+  /** 檔案資訊：第一行是檔名與狀態，後面每個提醒各一行 */
+  function showFileInfo(head, warns) {
+    var box = $('fileInfo');
+    box.textContent = '';
+    box.appendChild(el('span', 'line', head));
+    (warns || []).forEach(function (t) { box.appendChild(el('span', 'line warn', t)); });
+    box.hidden = false;
   }
 
   function mode() {
@@ -123,6 +142,9 @@
   function resetForm() {
     editing = null;
     picked = null;
+    checkSeq++;
+    checking = false;
+    syncSend();
     $('file').value = '';
     $('fileInfo').hidden = true;
     showErrors([]);
@@ -135,6 +157,9 @@
   function startEdit(s) {
     editing = s;
     picked = null;
+    checkSeq++;
+    checking = false;
+    syncSend();
     $('file').value = '';
     $('fileInfo').hidden = true;
     showErrors([]);
@@ -160,6 +185,10 @@
     var cls = await db.doc('classes/' + session.classId).get();
     open = cls.exists && cls.data().submitOpen === true;
     await loadMine();
+    // 全班共用代碼時，這台電腦上一次是誰交的看得出來；坐下來的不是同一個人就該先按「離開」
+    if (session.kind === 'class' && mine.length) {
+      $('who').textContent = session.cls + '　' + mine[0].seat + ' 號 ' + mine[0].name + '（不是你的話，請先按「離開」）';
+    }
     renderMine();
     resetForm();
     $('loading').hidden = true;
@@ -241,8 +270,13 @@
   });
 
   $('leave').addEventListener('click', async function () {
-    if (!confirm('要換成別的代碼嗎？\n\n用班級代碼交的作品，換代碼後在這台裝置就看不到狀態了。')) return;
+    var ask = session && session.kind === 'person'
+      ? '要離開嗎？\n\n下次用你自己的代碼進來，交過的作品都還在。'
+      : '要離開嗎？\n\n離開之後，這台電腦就不再認得你交的作品（老師那邊還在，不會不見）。';
+    if (!confirm(ask)) return;
     try { await A.leave(); } catch (e) {}
+    // 這台電腦記住的座號、姓名也一起清掉，下一個人不會看到
+    forget();
     $('code').value = '';
     showGate();
   });
@@ -253,22 +287,43 @@
 
   $('file').addEventListener('change', async function () {
     var f = $('file').files[0];
+    var seq = ++checkSeq;
     picked = null;
+    checking = false;
+    syncSend();
     $('fileInfo').hidden = true;
     showErrors([]);
     if (!f) return;
+    var label = f.name + '　' + C.formatSize(f.size);
     try {
       var r = await A.inspectFile(f);
-      picked = { file: f, bytes: r.bytes, html: r.html, info: r.info };
-      var text = f.name + '　' + C.formatSize(f.size);
-      if (r.info.hosts.length) text += '　會連到外部網站（' + r.info.hosts.slice(0, 4).join('、') + (r.info.hosts.length > 4 ? '…' : '') + '），試玩時需要網路。';
-      $('fileInfo').textContent = text;
-      $('fileInfo').hidden = false;
+      if (seq !== checkSeq) return;
+      checking = true;
+      syncSend();
+      showFileInfo(label + '　自動檢查中，大約 8 秒…');
       // 名稱、簡介空著的話，先用檔案裡寫的帶入，學生可以再改
       if (!$('title').value.trim()) $('title').value = C.extractTitle(r.html).slice(0, C.LIMITS.title);
       if (!$('desc').value.trim()) $('desc').value = C.extractDescription(r.html).slice(0, C.LIMITS.desc);
+      // 自動檢查：規則式檢查加上實際試跑。沒通過就不能送出，並告訴學生原因
+      var v = await A.vet(r.html);
+      if (seq !== checkSeq) return;
+      checking = false;
+      syncSend();
+      if (!v.ok) {
+        $('file').value = '';
+        $('fileInfo').hidden = true;
+        showErrors(['這個檔案沒有通過自動檢查，不能送出：'].concat(v.block.map(function (t) { return '・' + t; }))
+          .concat(['改好之後再選一次檔案。覺得是誤判的話，請把檔案拿給老師看。']));
+        return;
+      }
+      picked = { file: f, bytes: r.bytes };
+      showFileInfo(label + '　已通過自動檢查', v.warn);
     } catch (err) {
+      if (seq !== checkSeq) return;
+      checking = false;
+      syncSend();
       $('file').value = '';
+      $('fileInfo').hidden = true;
       showErrors([A.explain(err)]);
     }
   });
@@ -289,12 +344,12 @@
       desc: $('desc').value.trim()
     };
     var errs = C.checkEntry(fields);
-    if (!picked) errs.unshift('請選擇遊戲檔');
+    if (!picked) errs.unshift(checking ? '檔案還在自動檢查，請等幾秒再送出' : '請選擇遊戲檔');
     showErrors(errs);
     if (errs.length) return;
 
     busy = true;
-    $('send').disabled = true;
+    syncSend();
     try {
       var wasEdit = !!editing;
       await upload(fields);
@@ -307,13 +362,13 @@
     } catch (err) {
       progress(null);
       showErrors([err && err.code === 'permission-denied'
-        ? '送出沒有成功。可能的原因：老師關閉了收件、這個班的收件數已滿，或代碼已經更換。請重新整理頁面後再試，或問老師。'
+        ? '送出沒有成功。可能的原因：老師關閉了收件、這個班的收件數已滿、代碼已經更換，或距離上次輸入代碼超過 12 小時。請重新整理頁面後再試，或問老師。'
         : A.explain(err)]);
       // 可能已經建立了一筆「上傳未完成」，重新讀一次讓畫面跟實際狀況一致
       try { await loadMine(); renderMine(); } catch (e2) {}
     }
     busy = false;
-    $('send').disabled = false;
+    syncSend();
   });
 
   // ───────── 載入 ─────────

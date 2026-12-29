@@ -2,6 +2,8 @@
 <html lang="zh-Hant">
 <head>
 <meta charset="UTF-8">
+<!-- 這一頁裡的作品不准把自己的畫面換成別的網頁 -->
+<meta http-equiv="Content-Security-Policy" content="frame-src 'none'">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>試玩｜遊戲大廳</title>
 <link rel="icon" href="favicon.svg" type="image/svg+xml">
@@ -11,6 +13,7 @@
 <div class="bar">
   <a class="btn back" id="back" href="index.html">← 大廳</a>
   <span class="tag" id="previewTag" hidden>預覽（尚未上架）</span>
+  <span class="tag" id="notice" role="status" hidden></span>
   <div class="info">
     <h1 class="title" id="title">載入中…</h1>
     <div class="by" id="by"></div>

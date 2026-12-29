@@ -65,11 +65,36 @@
     return { enc: enc, size: u8.length, stored: body.length, parts: C.splitChunks(body, C.LIMITS.chunkBytes) };
   }
 
+  function tooBig() {
+    return userError('這份作品解開後超過 ' + C.formatSize(C.LIMITS.fileBytes) + ' 的上限，已經拒絕開啟。');
+  }
+
+  /**
+   * 解開存放的內容。一邊解一邊算大小，超過上限就停：
+   * 壓縮過的資料可以很小、解開卻大到把瀏覽器撐爆，不能等整份解完才發現。
+   */
   async function unpack(parts, enc) {
     var body = C.joinChunks(parts);
-    if (enc !== 'gzip') return body;
+    if (enc !== 'gzip') {
+      if (body.length > C.LIMITS.fileBytes) throw tooBig();
+      return body;
+    }
     if (typeof DecompressionStream === 'undefined') throw userError('這個瀏覽器太舊，開不了這個作品。請改用新版的 Chrome、Edge 或 Safari。');
-    return pipe(body, new DecompressionStream('gzip'));
+    var reader = new Blob([body]).stream().pipeThrough(new DecompressionStream('gzip')).getReader();
+    var out = [], total = 0;
+    try {
+      for (;;) {
+        var r = await reader.read();
+        if (r.done) break;
+        total += r.value.length;
+        if (total > C.LIMITS.fileBytes) throw tooBig();
+        out.push(r.value);
+      }
+    } catch (e) {
+      try { reader.cancel().catch(function () {}); } catch (e2) { /* 已經停了 */ }
+      throw e && e.friendly ? e : userError('這份作品的內容損壞，解不開。');
+    }
+    return C.joinChunks(out);
   }
 
   async function readParts(col, ids) {
@@ -115,20 +140,71 @@
     if (!file.size) throw userError('這個檔案是空的。');
     var bytes = await readFile(file);
     var html = C.decodeHtml(bytes);
-    var info = C.analyze(html);
+    var info = C.scan(html);
     if (!info.looksLikeHtml) throw userError('這個檔案看起來不是網頁，請確認選對檔案。');
     return { bytes: bytes, html: html, info: info };
   }
 
+  // ───────── 自動檢查 ─────────
+
+  /**
+   * 試跑：把作品放進隔離區實際開幾秒，看它會不會卡死、想不想跑去別的網頁、有沒有偷連別的網站。
+   * 實際執行在 check.html（見 check.js 開頭的說明），這裡開一個小框載入它、把內容交過去、等它回報。
+   */
+  function trial(html) {
+    return new Promise(function (resolve) {
+      var box = el('div', 'check-box');
+      box.setAttribute('role', 'status');
+      box.appendChild(el('div', 'check-label', '自動檢查中，大約 8 秒…'));
+      var f = document.createElement('iframe');
+      f.title = '自動檢查';
+      f.src = 'check.html';
+      box.appendChild(f);
+      var done = false;
+      function finish(result) {
+        if (done) return;
+        done = true;
+        clearTimeout(timer);
+        window.removeEventListener('message', onMessage);
+        box.remove();
+        resolve(result);
+      }
+      function onMessage(e) {
+        if (e.source !== f.contentWindow || e.origin !== location.origin || !e.data) return;
+        if (e.data.arcade === 'check-ready') f.contentWindow.postMessage({ arcade: 'check', html: html }, location.origin);
+        else if (e.data.arcade === 'checked') finish({ flags: e.data.flags || [], net: e.data.net || [] });
+      }
+      // 連檢查頁自己都沒有回應（整個被拖住）：一樣算卡住
+      var timer = setTimeout(function () { finish({ flags: ['frozen'], net: [] }); }, 25000);
+      window.addEventListener('message', onMessage);
+      document.body.appendChild(box);
+    });
+  }
+
+  /**
+   * 完整檢查：規則式檢查，再試跑。回傳 C.judge 的結果（ok 是 false 就不能上架）。
+   * 規則式檢查已經確定不行的話就不用試跑；always 設為 true 則無論如何都試跑（老師要看完整結果時用）。
+   */
+  async function vet(html, always) {
+    var found = C.scan(html);
+    if (found.block.length && !always) return C.judge(found, null);
+    return C.judge(found, await trial(html));
+  }
+
   // ───────── 通行證（學生用代碼換來的身分） ─────────
 
-  /** 目前的通行證；沒有、或代碼已被老師重設，就回傳 null */
+  /** 通行證的有效時間，和 firestore.rules 裡的數字是一對 */
+  var SESSION_MS = 12 * 60 * 60 * 1000;
+
+  /** 目前的通行證；沒有、過期了、或代碼已被老師重設，就回傳 null */
   async function getSession() {
     var u = await currentUser();
     if (!u) return null;
     var s = await db.doc('sessions/' + u.uid).get();
     if (!s.exists) return null;
     var d = s.data();
+    var at = d.at && d.at.toMillis ? d.at.toMillis() : 0;
+    if (Date.now() - at > SESSION_MS) return null;
     var c = await db.doc('codes/' + d.code).get();
     return c.exists ? d : null;
   }
@@ -143,17 +219,25 @@
     var d = c.data();
     var sess = {
       code: code, classId: d.classId, cls: d.cls, kind: d.kind, seat: d.seat,
-      // 每人一組：身分是「班級＋座號」，不跟著代碼走，老師重設代碼後還是同一個人
-      key: d.kind === 'person' ? 'p_' + d.classId + '_' + d.seat : 'u_' + u.uid,
+      // 每人一組：身分是「班級＋座號」，不跟著代碼走，老師重設代碼後還是同一個人。
+      // 全班共用：身分是「這個瀏覽器＋這個班」，同一台電腦換別班的人來用，互相看不到
+      key: d.kind === 'person' ? 'p_' + d.classId + '_' + d.seat : 'u_' + u.uid + '_' + d.classId,
       at: FV.serverTimestamp()
     };
     await db.doc('sessions/' + u.uid).set(sess);
     return sess;
   }
 
+  /**
+   * 離開：交出通行證。學生用的匿名身分也一起丟掉，
+   * 這樣下一個用這台電腦的人會是全新的身分，看不到前一個人的東西。
+   * （老師如果在同一個瀏覽器試用學生的流程，不會因此被登出。）
+   */
   async function leave() {
     var u = await currentUser();
-    if (u) await db.doc('sessions/' + u.uid).delete();
+    if (!u) return;
+    try { await db.doc('sessions/' + u.uid).delete(); } catch (e) { /* 已經沒有了也算離開 */ }
+    if (u.isAnonymous) await auth.signOut();
   }
 
   /** 公開清單。系統剛建好、老師還沒存過任何設定時是空的 */
@@ -190,7 +274,7 @@
     userError: userError, explain: explain,
     currentUser: currentUser, ensureUser: ensureUser,
     pack: pack, unpack: unpack, loadPublished: loadPublished, loadSubmission: loadSubmission,
-    readFile: readFile, inspectFile: inspectFile, range: range,
+    readFile: readFile, inspectFile: inspectFile, range: range, trial: trial, vet: vet,
     getSession: getSession, join: join, leave: leave, readSite: readSite,
     $: $, el: el, toast: toast, now: now
   };

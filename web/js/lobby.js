@@ -116,6 +116,7 @@
     }
     $('voteText').textContent = text;
     $('voteJoin').hidden = !(voting.open && !session);
+    $('voteLeave').hidden = !(voting.open && session);
   }
 
   async function loadBallot() {
@@ -151,7 +152,7 @@
       ballot = next;
       A.toast(at >= 0 ? '已取消這一票' : '已投票');
     } catch (e) {
-      A.toast(e && e.code === 'permission-denied' ? '投票沒有成功：老師可能已經關閉投票，或代碼已更換。請重新整理頁面。' : A.explain(e));
+      A.toast(e && e.code === 'permission-denied' ? '投票沒有成功：老師可能已經關閉投票、代碼已更換，或距離上次輸入代碼超過 12 小時。請重新整理頁面。' : A.explain(e));
     }
     saving = false;
     render();
@@ -160,6 +161,13 @@
   var pendingVote = null;   // 還沒輸入代碼就按了投票：輸入完接著投
 
   $('voteJoin').addEventListener('click', function () { pendingVote = null; askCode(); });
+  // 共用的電腦：投完票按離開，下一個人要輸入自己的代碼才能投
+  $('voteLeave').addEventListener('click', async function () {
+    if (!confirm('要離開嗎？\n\n已經投的票會保留。下一個用這台電腦的人要輸入自己的代碼才能投票。')) return;
+    try { await A.leave(); } catch (e) { /* 離不開就當作沒按 */ }
+    try { await loadBallot(); } catch (e) { session = null; ballot = []; }
+    render();
+  });
   $('codeCancel').addEventListener('click', function () { pendingVote = null; $('codeDlg').close(); });
   $('codeForm').addEventListener('submit', async function (e) {
     e.preventDefault();

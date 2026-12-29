@@ -43,9 +43,12 @@ service cloud.firestore {
       return get(/databases/$(database)/documents/sessions/$(request.auth.uid)).data;
     }
 
-    // 通行證還有效：當初用的代碼沒有被老師重設或刪除
+    // 通行證還有效：是 12 小時內換到的，而且當初用的代碼沒有被老師重設或刪除。
+    // 有期限是因為電腦教室的電腦是共用的：隔天坐到同一台的人，要自己輸入代碼才能用
     function sessionLive() {
-      return hasSession() && exists(/databases/$(database)/documents/codes/$(session().code));
+      return hasSession()
+        && session().at > request.time - duration.value(12, 'h')
+        && exists(/databases/$(database)/documents/codes/$(session().code));
     }
 
     function classData(classId) {
@@ -99,7 +102,8 @@ service cloud.firestore {
     }
 
     // 通行證：把這個匿名登入綁到某個班級（或某個座號）。內容必須和代碼文件一致，不能自己亂填
-    // key 是這個人的身分：全班共用一組代碼時是「這個瀏覽器」，每人一組時是「班級＋座號」。
+    // key 是這個人的身分：全班共用一組代碼時是「這個瀏覽器＋這個班」，每人一組時是「班級＋座號」。
+    // 兩種都帶著班級，所以同一台電腦換別班的人來用，看不到也動不了前一個人的作品和票。
     // 每人一組的 key 不跟著代碼走，所以老師重設代碼後，學生用新代碼進來還是同一個人
     // （之前交的作品、投的票都還在）；拿舊代碼的人則因為代碼已不存在而什麼都做不了。
     function validSession(d) {
@@ -109,7 +113,7 @@ service cloud.firestore {
         && d.code is string && d.code.matches('[A-Z0-9]{4,16}')
         && d.classId == c.classId && d.cls == c.cls && d.kind == c.kind && d.seat == c.seat
         && ((c.kind == 'person' && d.key == 'p_' + c.classId + '_' + string(c.seat))
-            || (c.kind == 'class' && d.key == 'u_' + request.auth.uid))
+            || (c.kind == 'class' && d.key == 'u_' + request.auth.uid + '_' + c.classId))
         && d.at == request.time;
     }
 
@@ -187,10 +191,12 @@ service cloud.firestore {
             && request.resource.data.note == resource.data.note
             && request.resource.data.gameId == resource.data.gameId
             && request.resource.data.created == resource.data.created)
-        // 上傳完成：只能把「上傳中」改成「待審」，其他欄位不能動
+        // 上傳完成：只能把「上傳中」改成「待審」，其他欄位不能動。
+        // 要在開始上傳後 30 分鐘內完成，不能先佔一個位置、等收件關閉之後才把內容補上
         || (sessionLive()
             && resource.data.key == session().key
             && resource.data.status == 'uploading'
+            && request.time < resource.data.updated + duration.value(30, 'm')
             && request.resource.data.status == 'pending'
             && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['status', 'updated'])
             && request.resource.data.updated == request.time);
@@ -206,6 +212,7 @@ service cloud.firestore {
         allow create, update: if sessionLive()
           && sub().key == session().key
           && sub().status == 'uploading'
+          && request.time < sub().updated + duration.value(30, 'm')
           && n.matches('[0-5]') && int(n) < sub().chunks
           && request.resource.data.keys().hasOnly(['data'])
           && request.resource.data.data is bytes

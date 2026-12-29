@@ -17,6 +17,12 @@
   var shown = {};        // 哪些班的代碼表是展開的
   var busy = false;
   var lastTally = null;
+  var previewed = {};    // 這次登入期間，每份學生作品預覽過的是第幾版
+  var lastActive = Date.now();
+  var idleOut = false;   // 是不是因為太久沒操作而被自動登出
+
+  // 太久沒操作就自動登出：教室的電腦常常是共用的，老師離開座位後不能一直停在管理畫面
+  var IDLE_MS = 30 * 60 * 1000;
 
   var MASK_TEXT = { none: '正常顯示', author: '遮蔽作者', all: '遮蔽作者與班級' };
   var SORT_TEXT = { random: '亂數', title: '依名稱' };
@@ -180,9 +186,50 @@
     }
     await saveSite();
     if (old) {
-      await Promise.all(A.range(old.chunks || 0).map(function (i) { return chunk(old.rev || 1, i).delete().catch(function () {}); }));
+      try { await sweepChunks(gid, rev); } catch (e) {
+        throw A.userError('No. ' + gid + ' 已經換成新內容，但舊內容沒有清乾淨。請按「重新整理」，再對它按一次「下架」和「重新上架」。');
+      }
     }
     return gid;
+  }
+
+  /**
+   * 把這個作品不是目前版本的內容清掉。
+   * 不照「上一版有幾塊」去刪，而是實際列出來看：之前如果有哪一次沒清乾淨，這次會一起清掉，
+   * 不然那些舊內容會一直留著、而且任何人都還讀得到。
+   */
+  async function sweepChunks(gid, rev) {
+    var all = await db.collection('games/' + gid + '/chunks').get();
+    var stale = all.docs.filter(function (d) { return d.id.indexOf(rev + '_') !== 0; });
+    if (!stale.length) return;
+    var batch = db.batch();
+    stale.forEach(function (d) { batch.delete(d.ref); });
+    await batch.commit();
+  }
+
+  // ───────── 自動檢查（老師端） ─────────
+
+  function bullets(list) {
+    return list.map(function (t) { return '・' + t; }).join('\n');
+  }
+
+  /** 通過檢查但有需要留意的地方（不是常見程式庫的外部網站、其他提醒）時，要老師看過再決定 */
+  function needsLook(v) {
+    return v.unknown.length > 0 || v.warn.some(function (t) { return t.indexOf('會連到外部網站') !== 0; });
+  }
+
+  /**
+   * 老師自己放上來的檔案（直接上架、換檔案）：一樣跑自動檢查，但由老師決定要不要照樣上架。
+   * 學生交的作品不走這裡，沒通過就是不能上架。
+   */
+  async function teacherVet(html, title) {
+    var v = await A.vet(html, true);
+    if (!v.ok) {
+      return confirm('《' + title + '》沒有通過自動檢查：\n' + bullets(v.block) +
+        '\n\n學生交的話會被擋下。這是你自己放上來的檔案，可以自己決定：仍然要上架嗎？');
+    }
+    if (needsLook(v)) return confirm('《' + title + '》通過自動檢查，請留意：\n' + bullets(v.warn) + '\n\n確定要上架嗎？');
+    return true;
   }
 
   // ───────── 待審作品 ─────────
@@ -214,7 +261,10 @@
       li.appendChild(info);
 
       var acts = el('div', 'acts');
-      if (s.status !== 'uploading') acts.appendChild(button('預覽', '', function () { openPreview(s.title, 'play.html?sub=' + encodeURIComponent(s.id)); }));
+      if (s.status !== 'uploading') acts.appendChild(button('預覽', '', function () {
+        previewed[s.id] = s.rev;
+        openPreview(s.title, 'play.html?sub=' + encodeURIComponent(s.id) + '&rev=' + encodeURIComponent(s.rev));
+      }));
       if (s.status === 'pending') {
         acts.appendChild(button('核准上架', 'primary', function () { run(function () { return approve(s); }); }));
         acts.appendChild(button('退回', '', function () { openReject(s); }));
@@ -240,9 +290,25 @@
       await loadAll();
       throw A.userError('這份作品剛剛有變動（學生重新上傳，或已經被處理），清單已更新，請再看一次。');
     }
+    // 學生可以在老師預覽之後重新上傳。核准的那一版如果不是看過的那一版，要先講清楚
+    if (previewed[sub.id] !== s.rev) {
+      var why = previewed[sub.id]
+        ? '學生在你預覽之後重新上傳了：你看過的是第 ' + previewed[sub.id] + ' 版，現在是第 ' + s.rev + ' 版。'
+        : '你還沒有預覽過這份作品。';
+      if (!confirm(why + '\n\n確定不看就核准《' + s.title + '》嗎？')) return;
+    }
     var parts = await readStored('submissions/' + sub.id + '/chunks', A.range(s.chunks).map(String));
+    // 以實際存放的內容再檢查一次。學生那一頁的檢查是在學生的瀏覽器做的，可以被繞過；這裡才是把關的地方
+    var bytes = await A.unpack(parts, s.enc);
+    var v = await A.vet(C.decodeHtml(bytes));
+    if (!v.ok) {
+      openReject(sub, ('自動檢查沒有通過：' + v.block.join(' ')).slice(0, 500));
+      A.toast('《' + s.title + '》沒有通過自動檢查，不能上架。');
+      return;
+    }
+    if (needsLook(v) && !confirm('《' + s.title + '》通過自動檢查，請留意：\n' + bullets(v.warn) + '\n\n確定要核准上架嗎？')) return;
     var gid = await publish({
-      parts: parts, enc: s.enc, size: s.size, stored: s.stored, gameId: s.gameId,
+      parts: parts, enc: s.enc, size: bytes.length, stored: s.stored, gameId: s.gameId,
       fields: { title: s.title, desc: s.desc, cls: s.cls, seat: s.seat, name: s.name, mode: s.mode, nick: s.nick, file: s.file },
       sub: { id: sub.id, rev: s.rev }
     });
@@ -251,9 +317,9 @@
   }
 
   var rejecting = null;
-  function openReject(s) {
+  function openReject(s, note) {
     rejecting = s;
-    $('rejectNote').value = '';
+    $('rejectNote').value = note || '';
     $('rejectDlg').showModal();
     $('rejectNote').focus();
   }
@@ -320,6 +386,8 @@
   }
 
   async function setOnline(g, online) {
+    // 先確認沒有舊版內容留著，不然下架之後舊版還是任何人都讀得到
+    await sweepChunks(g.id, g.rev);
     var batch = db.batch();
     batch.update(db.doc('games/' + g.id), { online: online, updated: A.now() });
     A.range(g.chunks).forEach(function (i) { batch.update(db.doc('games/' + g.id + '/chunks/' + g.rev + '_' + i), { pub: online }); });
@@ -551,7 +619,7 @@
             tr.appendChild(td);
             var act = el('td');
             act.appendChild(button('重設', '', function () {
-              if (!confirm('要重設 ' + c.name + ' ' + x.seat + ' 號的代碼嗎？\n\n舊代碼立刻失效。這位學生之前交的作品你仍然看得到，但學生用新代碼登入後看不到舊的狀態。')) return;
+              if (!confirm('要重設 ' + c.name + ' ' + x.seat + ' 號的代碼嗎？\n\n舊代碼立刻失效。這位學生之前交的作品和投的票都還在，用新代碼登入就看得到。')) return;
               run(async function () { await resetOne(c, x); await loadAll(); A.toast('已重設 ' + x.seat + ' 號的代碼'); });
             }));
             tr.appendChild(act);
@@ -696,7 +764,7 @@
     if (!f) return;
     try {
       var r = await A.inspectFile(f);
-      picked = { file: f, bytes: r.bytes };
+      picked = { file: f, bytes: r.bytes, html: r.html };
       $('editFileInfo').textContent = describeFile(f, r.info);
       $('editFileInfo').hidden = false;
       if (!$('eTitle').value.trim()) $('eTitle').value = C.extractTitle(r.html).slice(0, C.LIMITS.title);
@@ -735,6 +803,7 @@
         renderAll();
         A.toast('已儲存 No. ' + g.id);
       } else {
+        if (!(await teacherVet(file.html, fields.title))) return;
         var packed = await A.pack(file.bytes);
         if (packed.parts.length > C.LIMITS.maxChunks) throw A.userError('檔案太大，放不進去。');
         fields.file = file.file.name.slice(0, C.LIMITS.file);
@@ -752,6 +821,7 @@
     try { r = await A.inspectFile(f); } catch (err) { A.toast(A.explain(err)); return; }
     if (!confirm('要用「' + f.name + '」取代 No. ' + g.id + '《' + g.title + '》目前的檔案嗎？\n\n編號和玩家的存檔會保留。')) return;
     run(async function () {
+      if (!(await teacherVet(r.html, g.title))) return;
       var packed = await A.pack(r.bytes);
       if (packed.parts.length > C.LIMITS.maxChunks) throw A.userError('檔案太大，放不進去。');
       await publish({
@@ -865,7 +935,16 @@
     $('who').hidden = true;
   }
 
+  /** 登入狀態只留在這個分頁：關掉分頁或瀏覽器就登出，不會留在這台電腦上 */
+  function sessionOnly() {
+    return A.auth.setPersistence(firebase.auth.Auth.Persistence.SESSION).catch(function () {});
+  }
+  var sessionReady = null;
+
   async function enter() {
+    // 這項設定上線前就登入的老師，登入狀態原本是長期保留的，這裡一併改過來
+    await sessionOnly();
+    lastActive = Date.now();
     $('gate').hidden = true;
     $('loading').hidden = false;
     $('whoText').textContent = me.email || '';
@@ -877,7 +956,13 @@
 
   async function check(user) {
     me = user;
-    if (!user || user.isAnonymous) { gate('老師登入', '請用學校的 Google 帳號登入。', { login: true }); return; }
+    if (!user || user.isAnonymous) {
+      // 還沒有人登入時就先把「只留在這個分頁」設好，按登入時才不用等
+      if (!user) sessionReady = sessionOnly();
+      gate('老師登入', idleOut ? '超過 30 分鐘沒有操作，已經自動登出。請重新登入。' : '請用學校的 Google 帳號登入。', { login: true });
+      return;
+    }
+    idleOut = false;
     var owner;
     try {
       owner = await db.doc('config/owner').get();
@@ -905,6 +990,7 @@
 
   $('login').addEventListener('click', async function () {
     try {
+      await (sessionReady || sessionOnly());
       var provider = new firebase.auth.GoogleAuthProvider();
       // 先幫忙選到學校網域的帳號；真正的把關在資料庫規則，不是這裡
       provider.setCustomParameters({ hd: 'mail.tncvs.tn.edu.tw', prompt: 'select_account' });
@@ -926,6 +1012,17 @@
   function logout() { A.auth.signOut(); }
   $('logout').addEventListener('click', logout);
   $('gateLogout').addEventListener('click', logout);
+
+  ['pointerdown', 'keydown', 'wheel', 'touchstart'].forEach(function (type) {
+    window.addEventListener(type, function () { lastActive = Date.now(); }, { capture: true, passive: true });
+  });
+  setInterval(function () {
+    if (!me || me.isAnonymous || busy || Date.now() - lastActive < IDLE_MS) return;
+    idleOut = true;
+    // 開著的對話框和預覽一起關掉，登出後畫面上不留任何學生資料
+    Array.prototype.forEach.call(document.querySelectorAll('dialog[open]'), function (d) { d.close(); });
+    logout();
+  }, 20000);
 
   A.auth.onAuthStateChanged(function (user) {
     check(user).catch(function (e) {

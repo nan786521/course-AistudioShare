@@ -158,17 +158,205 @@ test('計票：只算這一輪、上架中的作品，同一張票重複的不�
   assert.deepEqual(C.tallyVotes([], 'r2', ['001']), { counts: {}, voters: 0 });
 });
 
-// 用假的視窗物件執行存檔程式，確認它給遊戲的 localStorage 行為正確
-function runShim(saved) {
-  const sent = [];
-  const win = {};
-  const sandbox = { window: win, parent: { postMessage: (m, o) => sent.push({ m: JSON.parse(JSON.stringify(m)), o }) }, Promise, Object, String, JSON };
-  vm.runInNewContext(C.saveShim('007', saved, 'https://example.test'), sandbox);
-  return { ls: win.localStorage, ss: win.sessionStorage, sent };
+// ───────── 作品檢查 ─────────
+// 注意：這個檔案裡的「壞東西」範例都故意把字串拆開寫。
+// 整串寫出來的話，防毒軟體會把這個測試檔當成真的惡意程式刪掉。
+
+test('外部網站：完整網址、跳脫過的網址、省略 https: 的寫法都找得到', () => {
+  const html = [
+    '<script src="https://CDN.jsdelivr.net/npm/x"></script>',
+    '<svg xmlns="http://www.w3.org/2000/svg"></svg>',           // 命名空間，不是連線
+    'fetch("https:\\/\\/api.example.org\\/v1")',                  // JSON 裡跳脫過的斜線
+    'new WebSocket("wss://ws.example.org/room")',
+    '<img src="//img.example.net/a.png">',
+    'background:url(//bg.example.net/b.png)',
+    '參考 https://docs.example.com. 這句結尾的句點不算',
+    'http://192.168.1.10/x 和 https://localhost/y 不是網域',
+  ].join('\n');
+  assert.deepEqual(C.findHosts(html), ['api.example.org', 'bg.example.net', 'cdn.jsdelivr.net', 'docs.example.com', 'img.example.net', 'ws.example.org']);
+  assert.deepEqual(C.findHosts('var s = "http" + "s://hidden.example.org/x";'), [], '拼出來的網址找不到，執行時會被擋下');
+});
+
+test('連線限制：只放行找到的網站，其餘一律不准', () => {
+  const none = C.gamePolicy([]);
+  assert.ok(none.startsWith("default-src 'none'"));
+  assert.ok(none.includes("script-src 'unsafe-inline' 'unsafe-eval' blob: data:;"), '程式只能是檔案裡寫的');
+  assert.ok(none.includes('connect-src data: blob:;'), '沒有列出網站時，不能對外連線');
+  for (const d of ["frame-src 'none'", "object-src 'none'", "form-action 'none'", "base-uri 'none'"]) assert.ok(none.includes(d), d);
+  assert.ok(!/https?:|wss?:/.test(none));
+  const some = C.gamePolicy(['a.example.org']);
+  assert.ok(some.includes('img-src data: blob: https://a.example.org;'));
+  assert.ok(some.includes('connect-src data: blob: https://a.example.org wss://a.example.org;'));
+  assert.ok(!some.includes('*'), '不能有萬用字元');
+});
+
+const page = (body) => '<!doctype html><html><head><title>t</title></head><body>' + body + '</body></html>';
+const codes = (html) => C.scan(html).block.map((b) => b.code);
+
+test('規則式檢查：金鑰', () => {
+  assert.deepEqual(codes(page('<script>const KEY = "AI' + 'za' + 'Sy' + 'A'.repeat(33) + '";</script>')), ['key']);
+  assert.deepEqual(codes(page('<script>const k = "s' + 'k-' + 'aB3'.repeat(16) + '";</script>')), ['key']);
+  assert.deepEqual(codes(page('-----BEGIN PRIV' + 'ATE KEY-----')), ['key']);
+  assert.deepEqual(codes(page('<script>t = "gh' + 'p_' + 'a1B2'.repeat(9) + '"</script>')), ['key']);
+  // 不是金鑰的：內嵌圖片的資料剛好出現同樣的字、很長的樣式名稱
+  assert.deepEqual(codes(page('<img src="data:image/png;base64,' + 'QUJD'.repeat(50) + 'AI' + 'za' + 'QUJD'.repeat(20) + '">')), []);
+  assert.deepEqual(codes(page('<div class="sk-folding-cube-wrapper-with-a-very-long-name"></div>')), []);
+  assert.deepEqual(codes(page('<p>task-' + 'aB3'.repeat(16) + '</p>')), []);
+});
+
+test('規則式檢查：密碼欄、帶走頁面、WebRTC、挖礦、下載執行檔、藏起來的程式', () => {
+  assert.deepEqual(codes(page('<input type="password">')), ['password']);
+  assert.deepEqual(codes(page('<input TYPE=password>')), ['password']);
+  assert.deepEqual(codes(page('<script>h("input",{type:"password"})</script>')), ['password']);
+  assert.deepEqual(codes(page('<script>i.setAttribute("type", "password")</script>')), ['password']);
+  assert.deepEqual(codes(page('<style>input[type="password"]{color:red}</style>')), [], '樣式選擇器不算');
+  assert.deepEqual(codes(page('<script>var o={password:!0,text:!0}</script>')), []);
+
+  assert.deepEqual(codes(page('<script>top.location = "https://example.com"</script>')), ['top']);
+  assert.deepEqual(codes(page('<script>window.parent.location.href="https://example.com"</script>')), ['top']);
+  assert.deepEqual(codes(page('<script>parent.location.replace(u)</script>')), ['top']);
+  assert.deepEqual(codes(page('<script>if (top.location == self.location) go(); enemy.parent.location = p; parent.postMessage(1, "*");</script>')), [], '比較、別的物件的屬性、傳訊息都不算');
+
+  assert.deepEqual(codes(page('<script>new RTCPeerConnection()</script>')), ['webrtc']);
+  assert.deepEqual(codes(page('<script src="https://coin' + 'hive.example.org/lib/m.js"></script>')), ['miner']);
+  assert.deepEqual(codes(page('<a href="https://x.example.org/setup.e' + 'xe">下載</a>')), ['download']);
+  assert.deepEqual(codes(page('<a download="game.b' + 'at" href="data:text/plain,hi">下載</a>')), ['download']);
+  assert.deepEqual(codes(page('<a download="score.txt" href="data:text/plain,hi">存成文字檔</a>')), []);
+  assert.deepEqual(codes(page('<script>ev' + 'al(at' + 'ob("YWJj"))</script>')), ['packed']);
+  assert.deepEqual(codes(page('<script>new Func' + 'tion(at' + 'ob(x))()</script>')), ['packed']);
+  assert.deepEqual(codes(page('<script>var img = atob(data); var n = eval("1+1"); setTimeout(tick, 16)</script>')), [], '只是用到 atob 或 eval 不算');
+});
+
+test('規則式檢查：提醒事項不擋上架；一般作品什麼都不會出現', () => {
+  const r = C.scan(page('<iframe src="https://www.youtube.com/embed/x"></iframe><script>navigator.mediaDevices.getUserMedia({video:true})</script>'));
+  assert.deepEqual(r.block, []);
+  assert.deepEqual(r.warn.map((w) => w.code), ['frames', 'sensor']);
+  assert.deepEqual(r.unknown, ['www.youtube.com']);
+  for (const f of ['a.html', 'a2.html', 'b.html']) {
+    const g = C.scan(readFileSync(new URL('./fixtures/' + f, import.meta.url), 'utf8'));
+    assert.deepEqual([g.block, g.warn, g.hosts], [[], [], []], f);
+  }
+  const libs = C.scan(page('<script src="https://cdn.tailwindcss.com"></script><link href="https://fonts.googleapis.com/css2" rel="stylesheet">'));
+  assert.deepEqual([libs.known, libs.unknown], [['cdn.tailwindcss.com', 'fonts.googleapis.com'], []]);
+  const many = C.scan(page(Array.from({ length: C.LIMITS.hosts + 1 }, (_, i) => 'https://h' + i + '.example.org/').join(' ')));
+  assert.deepEqual(many.block.map((b) => b.code), ['hosts']);
+});
+
+test('檢查結果：規則和試跑合起來，任何一項不行就是不行', () => {
+  const clean = C.scan(page('<p>hi</p>'));
+  assert.deepEqual(C.judge(clean, { flags: [], net: [] }), { ok: true, block: [], warn: [], hosts: [], unknown: [] });
+  const frozen = C.judge(clean, { flags: ['frozen'], net: [] });
+  assert.equal(frozen.ok, false);
+  assert.ok(frozen.block[0].includes('卡住'));
+  const sneak = C.judge(clean, { flags: [], net: ['evil.example.org'] });
+  assert.equal(sneak.ok, false);
+  assert.ok(sneak.block[0].includes('evil.example.org'));
+  assert.equal(C.judge(clean, { flags: ['navigate'], net: [] }).ok, false);
+  const noisy = C.judge(clean, { flags: ['dialogs'], net: [] });
+  assert.equal(noisy.ok, true, '對話框很多只提醒，不擋（猜數字這類用對話框問答的作品是正常的）');
+  assert.equal(noisy.warn.length, 1);
+  const hosts = C.judge(C.scan(page('<img src="https://img.example.org/a.png">')), { flags: [], net: [] });
+  assert.equal(hosts.ok, true);
+  assert.deepEqual(hosts.unknown, ['img.example.org']);
+  assert.ok(hosts.warn[0].includes('img.example.org'));
+  assert.equal(C.judge(C.scan(page('<input type="password">')), null).ok, false, '規則式檢查就不行的，不用試跑也是不行');
+});
+
+// ───────── 守門程式 ─────────
+
+// 用假的視窗物件執行守門程式
+function runGuard(opts = {}) {
+  const sent = [];        // 一般訊息（要等程式跑完才送得出去）
+  const fast = [];        // 專用通道（立刻送達）
+  const timers = [];
+  const listeners = {};
+  const dialogs = [];
+  const ports = [];
+  function MessageChannel() {
+    this.port1 = { postMessage: (m) => fast.push(JSON.parse(JSON.stringify(m))) };
+    this.port2 = { name: '交給外層的那一端' };
+    ports.push(this.port2);
+  }
+  const win = {
+    length: 0,
+    parent: { postMessage: (m, o, transfer) => sent.push({ m: JSON.parse(JSON.stringify(m)), o, transfer }) },
+    setInterval: (fn, ms) => { timers.push({ fn, ms }); return 4242; },
+    clearInterval: (id) => { win.cleared = (win.cleared || []).concat(id); },
+    clearTimeout: (id) => { win.cleared = (win.cleared || []).concat(id); },
+    alert: (t) => { dialogs.push(['alert', t]); },
+    confirm: (t) => { dialogs.push(['confirm', t]); return false; },
+    prompt: (t) => { dialogs.push(['prompt', t]); return '真的答案'; },
+    RTCPeerConnection: function () {},
+  };
+  const doc = { nodeType: 9, addEventListener: (t, fn) => { listeners[t] = fn; }, querySelectorAll: () => [] };
+  const sandbox = { window: win, document: doc, Promise, Object, String, JSON, Date, Error, Array };
+  if (!opts.old) sandbox.MessageChannel = MessageChannel;
+  vm.runInNewContext(C.guardScript({ id: '007', saved: opts.saved, origin: 'https://example.test', trial: opts.trial }), sandbox);
+  return { win, sent, fast, ports, timers, listeners, dialogs, ls: win.localStorage, ss: win.sessionStorage, of: (kind) => sent.filter((x) => x.m.arcade === kind).map((x) => x.m) };
 }
 
-test('存檔程式：行為和真正的 localStorage 一樣', async () => {
-  const { ls, ss, sent } = runShim({ best: '12' });
+test('守門程式：一開始打招呼，之後定時報平安，作品清不掉這個計時器', () => {
+  const g = runGuard();
+  assert.deepEqual([g.sent[0].m, g.sent[0].o], [{ arcade: 'hello' }, 'https://example.test'], '只送給大廳自己的網址');
+  assert.ok(g.sent[0].transfer.length === 1 && g.sent[0].transfer[0] === g.ports[0], '打招呼的同時交出專用通道');
+  assert.equal(g.timers.length, 1);
+  assert.equal(g.timers[0].ms, 1000);
+  g.timers[0].fn();
+  assert.deepEqual(g.fast, [{ arcade: 'beat' }], '心跳走專用通道');
+  assert.equal(g.of('beat').length, 0);
+  // 沒有專用通道的舊瀏覽器：退回一般訊息
+  const old = runGuard({ old: true });
+  assert.deepEqual([old.sent[0].m, old.sent[0].o, old.sent[0].transfer], [{ arcade: 'hello' }, 'https://example.test', undefined]);
+  old.timers[0].fn();
+  assert.equal(old.of('beat').length, 1);
+  g.win.clearInterval(4242);
+  g.win.clearTimeout(4242);
+  assert.equal(g.win.cleared, undefined, '報平安的計時器不能被清掉');
+  g.win.clearInterval(7);
+  assert.deepEqual(g.win.cleared, [7], '作品自己的計時器照常可以清');
+  assert.equal(runGuard({ trial: true }).timers[0].ms, 500, '試跑時報得更密');
+});
+
+test('守門程式：拿掉 WebRTC，回報被擋下的連線', () => {
+  const g = runGuard();
+  assert.equal(g.win.RTCPeerConnection, undefined);
+  assert.throws(() => { 'use strict'; g.win.RTCPeerConnection = function () {}; }, TypeError, '拿掉之後放不回去');
+  g.listeners.securitypolicyviolation({ blockedURI: 'https://Evil.example.org/collect?x=1' });
+  g.listeners.securitypolicyviolation({ blockedURI: 'https://evil.example.org/again' });
+  g.listeners.securitypolicyviolation({ blockedURI: 'inline' });
+  g.listeners.securitypolicyviolation({ blockedURI: 'wss://ws.example.org' });
+  assert.deepEqual(g.of('flag'), [{ arcade: 'flag', code: 'net', detail: 'evil.example.org' }, { arcade: 'flag', code: 'net', detail: 'ws.example.org' }], '同一個網站只報一次');
+});
+
+test('守門程式：對話框正常使用不受影響，太多就停用並中斷程式', () => {
+  const g = runGuard();
+  assert.equal(g.win.prompt('名字？'), '真的答案');
+  assert.equal(g.win.confirm('好嗎'), false);
+  g.win.alert('嗨');
+  assert.deepEqual(g.dialogs, [['prompt', '名字？'], ['confirm', '好嗎'], ['alert', '嗨']]);
+  assert.deepEqual(g.fast.map((m) => m.open), [true, false, true, false, true, false], '對話框的開和關都走專用通道，外層才能在對話框還開著的時候就知道');
+  assert.equal(g.of('dialog').length, 0);
+  for (let i = 0; i < 17; i++) g.win.alert('x');
+  assert.equal(g.dialogs.length, 20);
+  assert.throws(() => g.win.alert('第 21 個'), /太多對話框/);
+  assert.throws(() => g.win.prompt('之後也一樣'), /太多對話框/);
+  assert.equal(g.dialogs.length, 20, '超過之後不再真的跳出來');
+  assert.deepEqual(g.of('flag'), [{ arcade: 'flag', code: 'dialogs', detail: '' }]);
+});
+
+test('守門程式：試跑時對話框不真的跳出來（沒有人可以按），直接給答案', () => {
+  const g = runGuard({ trial: true });
+  assert.equal(g.win.alert('嗨'), undefined);
+  assert.equal(g.win.confirm('開始？'), true);
+  assert.equal(g.win.prompt('猜一個數字'), '1');
+  assert.deepEqual(g.dialogs, []);
+  // 一直問到答對為止的寫法：試跑時永遠答不對，要能跳出來，不能卡死
+  assert.throws(() => { for (;;) { if (g.win.prompt('猜') === '42') break; } }, /太多對話框/);
+  assert.deepEqual(g.of('flag').map((m) => m.code), ['dialogs']);
+});
+
+test('守門程式：給作品的 localStorage 行為和真的一樣', async () => {
+  const { ls, ss, of } = runGuard({ saved: { best: '12' } });
   assert.equal(ls.getItem('best'), '12', '之前的存檔要放得回來');
   assert.equal(ls.getItem('none'), null);
   ls.setItem('score', 5);
@@ -184,25 +372,33 @@ test('存檔程式：行為和真正的 localStorage 一樣', async () => {
   ls.removeItem('best');
   assert.equal(ls.length, 1);
   await Promise.resolve();
-  assert.equal(sent.length, 1, '同一段程式裡連續寫好幾次只送一次');
-  assert.deepEqual(sent[0].m, { arcade: 'save', id: '007', data: { score: '5' } });
-  assert.equal(sent[0].o, 'https://example.test', '只送給大廳自己的網址');
+  assert.deepEqual(of('save'), [{ arcade: 'save', id: '007', data: { score: '5' } }], '同一段程式裡連續寫好幾次只送一次');
   ls.clear();
   await Promise.resolve();
-  assert.deepEqual(sent[1].m.data, {});
+  assert.deepEqual(of('save')[1].data, {});
   ss.setItem('tmp', '1');
   assert.equal(ss.getItem('tmp'), '1');
   await Promise.resolve();
-  assert.equal(sent.length, 2, 'sessionStorage 不保存');
+  assert.equal(of('save').length, 2, 'sessionStorage 不保存');
 });
 
-test('存檔程式：插在最前面，存檔內容不會破壞網頁', () => {
-  const html = '<!doctype html><html><head><meta charset="utf-8"><script>var a=1;</script></head><body></body></html>';
-  const out = C.wrapGame(html, '007', { k: '</script><script>alert(1)</script>' }, 'https://example.test');
-  assert.ok(out.indexOf('<head><script>') > 0);
-  assert.equal(out.split('</script>').length, 3, '存檔裡的 </script> 不能提早結束程式');
-  assert.ok(out.endsWith('<meta charset="utf-8"><script>var a=1;</script></head><body></body></html>'));
-  assert.ok(C.wrapGame('<p>沒有 head</p>', '1', {}, '*').startsWith('<script>'));
+test('包裝作品：限制放在整份文件最前面，騙不過', () => {
+  const html = '<!DOCTYPE html><html lang="zh-Hant"><head><meta charset="utf-8"><script>var a=1;</script></head><body><img src="https://img.example.org/a.png"></body></html>';
+  const out = C.wrapGame(html, { id: '007', saved: { k: '</script><script>alert(1)</script>' }, origin: 'https://example.test' });
+  assert.ok(out.startsWith('<!DOCTYPE html><meta http-equiv="Content-Security-Policy" content="default-src \'none\';'), '原本的文件類型宣告保留在最前面，接著就是連線限制');
+  assert.ok(out.endsWith(html), '學生的檔案原文一個字都不改');
+  const head = out.slice(0, out.length - html.length);
+  assert.equal(head.split('</script>').length, 2, '存檔裡的 </script> 不能提早結束守門程式');
+  assert.ok(!head.includes('<!--'));
+  assert.ok(head.includes('img-src data: blob: https://img.example.org;'), '檔案裡寫到的網站才放行');
+  assert.ok(head.indexOf('Content-Security-Policy') < head.indexOf('<script>'), '連線限制要比任何程式都早');
+
+  // 在檔案開頭放一段寫著 head 的註解，想讓限制被插進註解裡
+  const trick = '<!-- <head> --><html><head><script>fetch("https://evil.example.org")</script></head></html>';
+  const wrapped = C.wrapGame(trick, { id: '1', origin: '*' });
+  assert.ok(wrapped.startsWith('<meta http-equiv="Content-Security-Policy"'), '沒有文件類型宣告的檔案不幫它加，排版方式才會和原本一樣');
+  assert.ok(wrapped.indexOf('<script>(function guardMain') < wrapped.indexOf('<!-- <head> -->'));
+  assert.ok(wrapped.endsWith(trick));
 });
 
 test('收存檔：格式不對或太大都不收', () => {
