@@ -36,12 +36,12 @@
     max-width: 1160px; margin: 0 auto; padding: 12px 20px;
     display: flex; flex-wrap: wrap; gap: 10px; align-items: center;
   }
-  input[type=search], select {
+  input[type=search] {
     font: inherit; color: var(--ink); background: var(--panel);
     border: 1px solid var(--line); border-radius: 10px; padding: 9px 12px; min-height: 42px;
   }
   input[type=search] { flex: 1 1 220px; min-width: 0; }
-  input:focus-visible, select:focus-visible, a:focus-visible, button:focus-visible {
+  input:focus-visible, a:focus-visible, button:focus-visible {
     outline: 3px solid var(--accent); outline-offset: 2px;
   }
   .chips { display: flex; flex-wrap: wrap; gap: 6px; }
@@ -81,18 +81,13 @@
 <header>
   <h1>遊戲大廳</h1>
   <p class="sub">同學用 AI Studio 做的網頁遊戲，點卡片就能玩。</p>
+  <p class="sub" id="maskNote" hidden></p>
 </header>
 
 <div class="bar">
   <div class="bar-in">
     <input type="search" id="q" placeholder="搜尋遊戲名稱或作者" aria-label="搜尋遊戲名稱或作者">
     <div class="chips" id="classes" role="group" aria-label="依班級篩選"></div>
-    <select id="sort" aria-label="排序方式">
-      <option value="id">依編號</option>
-      <option value="new">最新上架</option>
-      <option value="title">依名稱</option>
-      <option value="random">隨機</option>
-    </select>
     <span class="count" id="count" aria-live="polite"></span>
   </div>
 </div>
@@ -108,9 +103,29 @@
   'use strict';
   var data = window.ARCADE_DATA || { games: [] };
   var games = data.games || [];
-  var state = { q: '', cls: '', sort: 'id' };
+  var state = { q: '', cls: '' };
+  // 排序方式由老師在管理頁設定，訪客不能自己改：title 依名稱，其餘一律亂數
+  var sortMode = data.sort === 'title' ? 'title' : 'random';
+  // 亂數排序的種子：每位訪客不同，作品不會因為編號排前面就比較多人玩；
+  // 同一次瀏覽內固定，從試玩頁回到大廳時順序才不會變
+  function loadSeed() {
+    var fresh = String(Math.random()).slice(2);
+    try {
+      var s = sessionStorage.getItem('arcade-lobby:seed');
+      if (!s) { s = fresh; sessionStorage.setItem('arcade-lobby:seed', s); }
+      return s;
+    } catch (e) { return fresh; }
+  }
+  var seed = loadSeed();
   var randomKey = {};
-  games.forEach(function (g) { randomKey[g.id] = Math.random(); });
+  games.forEach(function (g) { randomKey[g.id] = mix(seed + ':' + g.id); });
+
+  // 遮蔽中（例如投票期間）清單裡本來就沒有作者資料，這裡只是告訴同學不是漏掉
+  if (data.mask === 'author' || data.mask === 'all') {
+    var note = document.getElementById('maskNote');
+    note.textContent = data.mask === 'all' ? '目前不顯示作者與班級。' : '目前不顯示作者。';
+    note.hidden = false;
+  }
 
   var grid = document.getElementById('grid');
   var empty = document.getElementById('empty');
@@ -121,6 +136,14 @@
     var h = 0;
     for (var i = 0; i < id.length; i++) h = (h * 31 + id.charCodeAt(i)) % 360;
     return (h * 47) % 360;
+  }
+
+  // 把「種子＋編號」攪成一個數字，當隨機排序的依據；同一個種子算出來的順序固定
+  function mix(s) {
+    var h = 2166136261;
+    for (var i = 0; i < s.length; i++) { h ^= s.charCodeAt(i); h = Math.imul(h, 16777619); }
+    h ^= h >>> 15; h = Math.imul(h, 2246822507); h ^= h >>> 13; h = Math.imul(h, 3266489909); h ^= h >>> 16;
+    return h >>> 0;
   }
 
   function el(tag, cls, text) {
@@ -167,10 +190,8 @@
       return ((g.title || '') + ' ' + (g.author || '') + ' ' + (g.desc || '') + ' ' + g.id).toLowerCase().indexOf(q) >= 0;
     });
     list.sort(function (a, b) {
-      if (state.sort === 'new') return (b.added || '').localeCompare(a.added || '') || b.id.localeCompare(a.id);
-      if (state.sort === 'title') return (a.title || '').localeCompare(b.title || '', 'zh-Hant');
-      if (state.sort === 'random') return randomKey[a.id] - randomKey[b.id];
-      return a.id.localeCompare(b.id);
+      if (sortMode === 'title') return (a.title || '').localeCompare(b.title || '', 'zh-Hant') || a.id.localeCompare(b.id);
+      return randomKey[a.id] - randomKey[b.id];
     });
 
     grid.textContent = '';
@@ -200,7 +221,6 @@
   }
 
   document.getElementById('q').addEventListener('input', function (e) { state.q = e.target.value; render(); });
-  document.getElementById('sort').addEventListener('change', function (e) { state.sort = e.target.value; render(); });
   render();
 })();
 </script>
