@@ -25,6 +25,7 @@
   <section class="panel narrow-page" id="gate" hidden>
     <h2 id="gateTitle">老師登入</h2>
     <p id="gateText">請用學校的 Google 帳號登入。</p>
+    <p class="hint" id="gateHint" hidden>這台電腦如果是和別人共用的，請注意：這裡登出，不會連你的 Google 帳號一起登出。下一個人按「用 Google 帳號登入」，可以直接選到你的帳號進來。請<a href="https://accounts.google.com/Logout" target="_blank" rel="noopener">到 Google 把帳號也登出</a>；下次建議改用無痕視窗登入，關掉視窗就什麼都不留。</p>
     <p class="err" id="gateErr" hidden></p>
     <div class="dlg-acts">
       <button class="btn" type="button" id="gateLogout" hidden>登出，換一個帳號</button>
@@ -193,6 +194,16 @@
       <button class="btn primary" type="submit">退回</button>
     </div>
   </form>
+</dialog>
+
+<!-- 自動檢查的結果：有需要老師看過再決定的事項時才出現 -->
+<dialog id="vetDlg" aria-labelledby="vetTitle">
+  <h2 id="vetTitle"></h2>
+  <div class="vet-body" id="vetBody"></div>
+  <div class="dlg-acts">
+    <button class="btn" type="button" id="vetCancel">取消</button>
+    <button class="btn primary" type="button" id="vetOk">確定上架</button>
+  </div>
 </dialog>
 
 <!-- 預覽 -->

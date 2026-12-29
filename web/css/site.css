@@ -170,6 +170,11 @@ dialog.wide { width: min(1100px, calc(100vw - 32px)); height: min(820px, calc(10
 dialog.wide[open] { display: flex; }
 dialog.wide iframe { flex: 1; width: 100%; border: 1px solid var(--line); border-radius: 10px; background: #000; min-height: 0; }
 .dlg-acts { display: flex; flex-wrap: wrap; gap: 8px; justify-content: flex-end; margin-top: 8px; }
+/* 自動檢查結果的視窗：內容再多都要看得到，所以可以捲動、長的網址會折行 */
+.vet-body { max-height: min(60vh, 520px); overflow: auto; }
+.vet-body ul { margin: 4px 0 12px; padding-left: 22px; }
+.vet-body li { margin: 3px 0; overflow-wrap: anywhere; }
+.vet-body .hosts li { font-family: ui-monospace, Consolas, "Courier New", monospace; font-size: 14px; }
 .dlg-head { display: flex; gap: 10px; align-items: center; }
 .dlg-head .grow { flex: 1; min-width: 0; font-weight: 700; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 
