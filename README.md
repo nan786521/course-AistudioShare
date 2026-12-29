@@ -2,8 +2,9 @@
 
 同學用 AI Studio 製作的網頁遊戲集結，點進去就能試玩。
 
-- 線上版（0.3.0 起）：https://tncvs-gamelevelup.web.app
-- 舊版（靜態頁，`docs/`）：https://nan786521.github.io/course-AistudioShare/
+網址：https://tncvs-gamelevelup.web.app
+
+舊網址 https://nan786521.github.io/course-AistudioShare/ 會自動轉到上面這個。
 
 老師怎麼用，請看[使用說明](使用說明.md)。
 
@@ -40,7 +41,7 @@ web/              線上版的頁面（發布到 Firebase Hosting）
   js/fb.js        和 Firebase 打交道的共用部分
 firestore.rules   存取規則
 tests/            測試
-docs/             舊版靜態頁（GitHub Pages）
+docs/             舊網址的轉址頁（GitHub Pages），以及舊版留下的範例作品檔
 ```
 
 ## 測試
