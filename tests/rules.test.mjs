@@ -627,3 +627,265 @@ test('投票：老師關閉、換輪次或重設代碼後，就不能再投', as
   await assertSucceeds(owner.doc('codes/ABC234').delete());
   await assertFails(a.doc('votes/u_A1_c1').set(ballot({ round: 'r2', games: ['001'] })));
 });
+
+// ═════════════ 邊界、缺資料、同一次寫入夾帶多筆 ═════════════
+// 這一段是規則審查後補的：前面的測試多半是「照正常流程走，偷改一個欄位」，
+// 這裡測的是不照流程來的寫法（一次寫入夾好幾筆、資料缺一塊、型別亂放）
+
+const inc = (n) => firebase.firestore.FieldValue.increment(n);
+const admin = (fn) => env.withSecurityRulesDisabled((ctx) => fn(ctx.firestore()));
+const c3Session = (uid) => ({ code: 'CCC234', classId: 'c3', cls: '資一丙', kind: 'class', seat: 0, key: 'u_' + uid + '_c3', at: now() });
+const addC3 = () => admin(async (db) => {
+  await db.doc('classes/c3').set({ name: '資一丙', mode: 'class', submitOpen: true, cap: 3 });
+  await db.doc('quota/c3').set({ n: 0, last: '' });
+  await db.doc('codes/CCC234').set({ classId: 'c3', cls: '資一丙', kind: 'class', seat: 0 });
+});
+
+test('認領者文件：學校帳號讀得到（用來判斷自己是不是管理者），其他人讀不到，也不能列出', async () => {
+  await assertSucceeds(owner.doc('config/owner').get());
+  await assertSucceeds(staff.doc('config/owner').get());
+  await assertFails(gmail.doc('config/owner').get());
+  await assertFails(anon('A1').doc('config/owner').get());
+  await assertFails(staff.collection('config').get());
+  await assertFails(anon('A1').collection('config').get());
+});
+
+test('一次寫入：不能建兩件作品卻只加一次計數，也不能把計數寫兩次', async () => {
+  const a = await joinClass('A1');
+  const two = (quota) => {
+    const b = a.batch();
+    b.set(a.doc('submissions/u_A1_c1_0'), subData('A1'));
+    b.set(a.doc('submissions/u_A1_c1_1'), subData('A1'));
+    quota(b, a.doc('quota/c1'));
+    return b.commit();
+  };
+  await assertFails(two((b, q) => b.update(q, { n: inc(1), last: 'u_A1_c1_0' })));
+  await assertFails(two((b, q) => b.update(q, { n: inc(1), last: 'u_A1_c1_1' })));
+  await assertFails(two((b, q) => b.update(q, { n: inc(2), last: 'u_A1_c1_1' })));
+  await assertFails(two((b, q) => {
+    b.update(q, { n: inc(1), last: 'u_A1_c1_0' });
+    b.update(q, { n: inc(1), last: 'u_A1_c1_1' });
+  }));
+  // 交一件、計數先加一再減回去
+  const back = a.batch();
+  back.set(a.doc('submissions/u_A1_c1_0'), subData('A1'));
+  back.update(a.doc('quota/c1'), { n: inc(1), last: 'u_A1_c1_0' });
+  back.update(a.doc('quota/c1'), { n: inc(-1), last: 'u_A1_c1_0' });
+  await assertFails(back.commit());
+  // 以上都是整批退回：一件都沒建起來，計數也沒動
+  assert.equal((await owner.doc('quota/c1').get()).data().n, 0);
+  assert.equal((await owner.collection('submissions').get()).size, 0);
+});
+
+test('一次寫入：建立作品的同時不能順手把它改成已核准', async () => {
+  const a = await joinClass('A1');
+  for (const change of [
+    { status: 'approved', gameId: '001', updated: now() },
+    { gameId: '001' },
+    { note: '老師說很棒' },
+  ]) {
+    const b = a.batch();
+    b.set(a.doc('submissions/u_A1_c1_0'), subData('A1'));
+    b.update(a.doc('quota/c1'), { n: inc(1), last: 'u_A1_c1_0' });
+    b.update(a.doc('submissions/u_A1_c1_0'), change);
+    await assertFails(b.commit());
+  }
+  assert.equal((await owner.collection('submissions').get()).size, 0);
+});
+
+test('收件計數：格式不對就擋下；明確寫數字也可以，但只能剛好加一', async () => {
+  const a = await joinClass('A1');
+  const withQuota = (q, slot = 0) => {
+    const id = 'u_A1_c1_' + slot;
+    const b = a.batch();
+    b.set(a.doc('submissions/' + id), subData('A1'));
+    b.update(a.doc('quota/c1'), typeof q === 'function' ? q(id) : q);
+    return b.commit();
+  };
+  await assertFails(withQuota((id) => ({ n: inc(1), last: id, extra: 1 })));
+  await assertFails(withQuota((id) => ({ n: 2, last: id })));
+  await assertFails(withQuota((id) => ({ n: 0, last: id })));
+  await assertFails(withQuota((id) => ({ n: -1, last: id })));
+  await assertFails(withQuota((id) => ({ n: '1', last: id })));
+  await assertFails(withQuota({ n: inc(1), last: 123 }));
+  await assertFails(withQuota({ n: inc(1) }));                                             // 沒有指出是哪一件
+  await assertSucceeds(withQuota((id) => ({ n: 1, last: id })));
+  await assertFails(withQuota((id) => ({ n: 1, last: id }), 1));                            // 已經是 1 了，不能再寫 1
+  await assertSucceeds(withQuota((id) => ({ n: 2, last: id }), 1));
+  // 文件編號裡有規定以外的字元（正常登入拿到的編號不會有）就交不了
+  const odd = anon('A-1');
+  await assertSucceeds(odd.doc('sessions/A-1').set(classSession('A-1')));
+  await assertFails(createSub(odd, 'A-1', 0));
+});
+
+test('缺資料：班級、計數或公開清單不存在或缺欄位時，交作品和投票一律被拒絕', async () => {
+  const a = await joinClass('A1');
+  // 計數文件不見了：交不了，學生也不能自己建一份回來
+  await admin((db) => db.doc('quota/c1').delete());
+  await assertFails(createSub(a, 'A1', 0));
+  const b = a.batch();
+  b.set(a.doc('submissions/u_A1_c1_0'), subData('A1'));
+  b.set(a.doc('quota/c1'), { n: 1, last: 'u_A1_c1_0' });
+  await assertFails(b.commit());
+  await admin((db) => db.doc('quota/c1').set({ last: '' }));                                // 沒有 n
+  await assertFails(createSub(a, 'A1', 0));
+  await admin((db) => db.doc('quota/c1').set({ n: 0, last: '' }));
+  // 班級文件缺欄位或不見了
+  await admin((db) => db.doc('classes/c1').set({ name: '資一甲', mode: 'class', submitOpen: true }));   // 沒有上限
+  await assertFails(createSub(a, 'A1', 0));
+  await admin((db) => db.doc('classes/c1').set({ name: '資一甲', mode: 'class', cap: 3 }));             // 沒有收件開關
+  await assertFails(createSub(a, 'A1', 0));
+  await admin((db) => db.doc('classes/c1').set({ name: '資一甲', mode: 'class', submitOpen: 'true', cap: 3 }));
+  await assertFails(createSub(a, 'A1', 0));
+  await admin((db) => db.doc('classes/c1').delete());
+  await assertFails(createSub(a, 'A1', 0));
+  await admin((db) => db.doc('classes/c1').set({ name: '資一甲', mode: 'class', submitOpen: true, cap: 3 }));
+  await assertSucceeds(createSub(a, 'A1', 0));                                             // 補齊之後就正常
+  // 公開清單缺投票設定、缺作品編號清單、或整份不見了
+  const v = a.doc('votes/u_A1_c1');
+  await admin((db) => db.doc('config/site').set({ v: 1, ids: ['001'], games: [] }));
+  await assertFails(v.set(ballot({ games: ['001'] })));
+  await admin((db) => db.doc('config/site').set({ v: 1, voting: { open: true, round: 'r1', max: 2 }, games: [] }));
+  await assertFails(v.set(ballot({ games: ['001'] })));
+  await admin((db) => db.doc('config/site').set({ v: 1, voting: { open: 'yes', round: 'r1', max: 2 }, ids: ['001'], games: [] }));
+  await assertFails(v.set(ballot({ games: ['001'] })));
+  await admin((db) => db.doc('config/site').delete());
+  await assertFails(v.set(ballot({ games: ['001'] })));
+  await assertFails(v.set(ballot({ games: [] })));
+});
+
+test('投票：票單裡放奇怪的型別也擋得住', async () => {
+  await openVoting();
+  const a = await joinClass('A1');
+  const v = a.doc('votes/u_A1_c1');
+  for (const games of [[1], [null], [true], [{}], [{ id: '001' }], ['001', 1], { 0: '001' }, null, 1]) {
+    await assertFails(v.set(ballot({ games })));
+  }
+  for (const round of [1, null, ['r1'], { r: 'r1' }]) await assertFails(v.set(ballot({ round })));
+  for (const classId of [null, 1, ['c1']]) await assertFails(v.set(ballot({ classId })));
+  await assertSucceeds(v.set(ballot({ games: ['003'] })));
+});
+
+test('通行證：代碼格式不對的，就算資料庫裡真的有這份代碼文件也換不到', async () => {
+  const data = { classId: 'c1', cls: '資一甲', kind: 'class', seat: 0 };
+  const odd = ['abc234', 'ABC', 'A'.repeat(17), 'AB-234', 'AB 234', 'ＡＢＣ２３４'];
+  const fine = ['ABCD', 'A'.repeat(16)];
+  await admin(async (db) => { for (const c of odd.concat(fine)) await db.doc('codes/' + c).set(data); });
+  const db = anon('A1');
+  for (const code of odd) await assertFails(db.doc('sessions/A1').set({ ...classSession('A1'), code }));
+  for (const code of [123, null, true, ['ABC234'], { code: 'ABC234' }]) {
+    await assertFails(db.doc('sessions/A1').set({ ...classSession('A1'), code }));
+  }
+  for (const code of fine) await assertSucceeds(db.doc('sessions/A1').set({ ...classSession('A1'), code }));
+});
+
+test('通行證：不能刪別人的、不能列出；老師可以收回學生的', async () => {
+  const a = await joinClass('A1');
+  const b = await joinClass('A2');
+  await assertFails(b.doc('sessions/A1').delete());
+  await assertFails(visitor.doc('sessions/A1').delete());
+  await assertFails(staff.doc('sessions/A1').delete());                                    // 學校帳號但不是老師
+  await assertFails(a.collection('sessions').get());
+  await assertFails(a.collection('sessions').where('classId', '==', 'c1').get());
+  await assertSucceeds(a.doc('classes/c1').get());
+  await assertSucceeds(coTeacher.doc('sessions/A1').delete());
+  await assertFails(a.doc('classes/c1').get());                                            // 被收回後就沒有通行證了
+  await assertSucceeds(b.doc('sessions/A2').delete());                                     // 自己的可以刪（按「離開」）
+  await assertFails(b.doc('classes/c1').get());
+});
+
+test('作品與內容的邊界：還沒交過的位置、不存在的作品、塊數上限', async () => {
+  const a = await joinClass('A1');
+  // 還沒交過：指名讀某個位置會被拒絕（網頁是用「找出我的作品」的查詢，查得到空的結果）
+  await assertFails(a.doc('submissions/u_A1_c1_0').get());
+  const mine = await assertSucceeds(a.collection('submissions').where('key', '==', 'u_A1_c1').get());
+  assert.equal(mine.size, 0);
+  await assertFails(a.doc('submissions/u_A1_c1_0/chunks/0').set({ data: bytes(10) }));     // 作品不存在就不能放內容
+  await assertFails(a.doc('submissions/u_A1_c1_0/chunks/0').get());
+  await assertFails(a.doc('submissions/u_A1_c1_0').update({ status: 'pending', updated: now() }));
+  await assertSucceeds(createSub(a, 'A1', 0, { chunks: 6 }));
+  const c = (n) => a.doc('submissions/u_A1_c1_0/chunks/' + n);
+  await assertSucceeds(c(5).set({ data: bytes(10) }));                                     // 最多 6 塊，編號 0 到 5
+  for (const n of ['6', '-1', '05', '5 ', '1.0', '１']) await assertFails(c(n).set({ data: bytes(10) }));
+  await assertFails(a.doc('submissions/u_A1_c1_0/chunks/0/deeper/x').set({ data: bytes(10) }));
+});
+
+test('待審中可以重交，但內容一換版次一定加一（老師頁靠版次確認：看過的和核准的是同一份）', async () => {
+  const a = await joinClass('A1');
+  await assertSucceeds(createSub(a, 'A1', 0));
+  const d = a.doc('submissions/u_A1_c1_0');
+  const c0 = a.doc('submissions/u_A1_c1_0/chunks/0');
+  await assertSucceeds(c0.set({ data: bytes(10) }));
+  await assertSucceeds(d.update({ status: 'pending', updated: now() }));
+  const snap = (await d.get()).data();
+  // 待審中：內容不能直接換，也不能用同一個版次重來
+  await assertFails(c0.set({ data: bytes(20) }));
+  await assertFails(d.set({ ...snap, status: 'uploading', updated: now() }));
+  // 夾在同一次寫入裡也不行
+  const withVote = a.batch();
+  withVote.set(c0, { data: bytes(20) });
+  withVote.set(a.doc('sessions/A1'), classSession('A1'));                                   // 一筆本來就合法的寫入
+  await assertFails(withVote.commit());
+  const sameRev = a.batch();
+  sameRev.set(d, { ...snap, status: 'uploading', updated: now() });
+  sameRev.set(c0, { data: bytes(20) });
+  sameRev.update(d, { status: 'pending', updated: now() });
+  await assertFails(sameRev.commit());
+  assert.equal((await owner.doc('submissions/u_A1_c1_0/chunks/0').get()).data().data.toUint8Array().length, 10);
+  // 正常重交：版次加一之後才能換內容
+  await assertSucceeds(d.set({ ...snap, status: 'uploading', rev: snap.rev + 1, updated: now() }));
+  await assertSucceeds(c0.set({ data: bytes(20) }));
+  await assertSucceeds(d.update({ status: 'pending', updated: now() }));
+  assert.equal((await owner.doc('submissions/u_A1_c1_0').get()).data().rev, snap.rev + 1);
+});
+
+test('換到別班之後，原班還在上傳中的作品不能繼續傳或送審；換回來才可以', async () => {
+  await addC3();
+  const pc = await joinClass('PC1');
+  await assertSucceeds(createSub(pc, 'PC1', 0));                                           // 上傳中
+  const d = pc.doc('submissions/u_PC1_c1_0');
+  await assertSucceeds(pc.doc('sessions/PC1').set(c3Session('PC1')));
+  await assertFails(d.collection('chunks').doc('0').set({ data: bytes(10) }));
+  await assertFails(d.collection('chunks').get());
+  await assertFails(d.update({ status: 'pending', updated: now() }));
+  await assertSucceeds(pc.doc('sessions/PC1').set(classSession('PC1')));
+  await assertSucceeds(d.collection('chunks').doc('0').set({ data: bytes(10) }));
+  await assertSucceeds(d.update({ status: 'pending', updated: now() }));
+});
+
+test('每人一組的代碼換成班級代碼後：原本那個座號的作品和票都碰不到；換回來還是同一個人', async () => {
+  await openVoting();
+  const p = await joinPerson('P1');
+  const base = { key: 'p_c2_5', classId: 'c2', cls: '資一乙', seat: 5 };
+  await assertSucceeds(createSub(p, 'P1', 0, base));
+  await assertSucceeds(p.doc('votes/p_c2_5').set(ballot({ classId: 'c2' })));
+  await assertSucceeds(p.doc('sessions/P1').set(classSession('P1')));                       // 改輸入甲班的班級代碼
+  await assertFails(p.doc('submissions/p_c2_5_0').get());
+  await assertFails(p.collection('submissions').where('key', '==', 'p_c2_5').get());
+  await assertFails(p.doc('submissions/p_c2_5_0/chunks/0').set({ data: bytes(10) }));
+  await assertFails(p.doc('submissions/p_c2_5_0').update({ status: 'pending', updated: now() }));
+  await assertFails(p.doc('votes/p_c2_5').get());
+  await assertFails(p.doc('votes/p_c2_5').set(ballot({ classId: 'c2', games: ['003'] })));
+  await assertFails(p.doc('votes/p_c2_5').set(ballot({ games: ['003'] })));
+  await assertSucceeds(p.doc('sessions/P1').set(personSession()));
+  await assertSucceeds(p.doc('submissions/p_c2_5_0').get());
+  assert.deepEqual((await assertSucceeds(p.doc('votes/p_c2_5').get())).data().games, ['001', '002']);
+});
+
+test('訪客：不存在或沒標示公開的遊戲內容讀不到，也不能跨作品一次撈全部', async () => {
+  await admin(async (db) => {
+    await db.doc('games/003').set({ title: '丙', online: true });
+    await db.doc('games/003/chunks/1_0').set({ data: bytes(10) });                         // 沒有 pub 欄位
+    await db.doc('games/003/chunks/1_1').set({ data: bytes(10), pub: 'true' });            // 不是布林值
+    await db.doc('games/003/chunks/1_2').set({ data: bytes(10), pub: 1 });
+  });
+  for (const p of ['games/001/chunks/9_9', 'games/999/chunks/1_0', 'games/003/chunks/1_0', 'games/003/chunks/1_1', 'games/003/chunks/1_2']) {
+    await assertFails(visitor.doc(p).get());
+  }
+  const a = await joinClass('A1');
+  for (const db of [visitor, a, staff]) {
+    await assertFails(db.collectionGroup('chunks').get());
+    await assertFails(db.collectionGroup('chunks').where('pub', '==', true).get());
+    await assertFails(db.collection('games/001/chunks').where('pub', '==', true).get());
+  }
+});
