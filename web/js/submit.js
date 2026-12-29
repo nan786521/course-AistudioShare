@@ -20,15 +20,18 @@
     rejected: ['老師退回', 'bad']
   };
 
-  // 座號、姓名記在這台裝置，下次不用重打（只存在瀏覽器裡，不會送到別的地方）
+  // 座號、姓名記在這台裝置，下次不用重打（只存在瀏覽器裡，不會送到別的地方）。
+  // 記的時候連「是誰的」一起記（通行證的 key），拿出來用之前先對一次：
+  // 電腦教室的電腦是共用的，不是同一個人就不帶入，免得把上一個人的座號、姓名顯示給下一個人
   function remembered() {
-    try { return JSON.parse(localStorage.getItem('arcade:me') || '{}') || {}; } catch (e) { return {}; }
+    try {
+      var me = JSON.parse(localStorage.getItem('arcade:me') || '{}') || {};
+      return session && me.key === session.key ? me : {};
+    } catch (e) { return {}; }
   }
   function remember(v) {
+    v.key = session.key;
     try { localStorage.setItem('arcade:me', JSON.stringify(v)); } catch (e) {}
-  }
-  function forget() {
-    try { localStorage.removeItem('arcade:me'); } catch (e) {}
   }
 
   // 上傳中、或檔案還在檢查時，不能按送出
@@ -274,11 +277,10 @@
       ? '要離開嗎？\n\n下次用你自己的代碼進來，交過的作品都還在。'
       : '要離開嗎？\n\n離開之後，這台電腦就不再認得你交的作品（老師那邊還在，不會不見）。';
     if (!confirm(ask)) return;
-    try { await A.leave(); } catch (e) {}
-    // 這台電腦記住的座號、姓名也一起清掉，下一個人不會看到
-    forget();
-    $('code').value = '';
-    showGate();
+    // 這台電腦記住的座號、姓名會一起清掉（A.leave 裡做）。
+    // 然後整頁重新載入：只把畫面藏起來的話，剛才的作品清單和姓名都還留在這一頁裡
+    try { await A.leave(); } catch (e) { A.forgetMe(); }
+    location.reload();
   });
 
   Array.prototype.forEach.call(document.querySelectorAll('input[name=mode]'), function (r) {

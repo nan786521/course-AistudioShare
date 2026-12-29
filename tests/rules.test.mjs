@@ -79,14 +79,38 @@ const anon = (uid) => env.authenticatedContext(uid, ANON).firestore();
 const classSession = (uid) => ({ code: 'ABC234', classId: 'c1', cls: '資一甲', kind: 'class', seat: 0, key: 'u_' + uid + '_c1', at: now() });
 const personSession = (code = 'PERS0005') => ({ code, classId: 'c2', cls: '資一乙', kind: 'person', seat: 5, key: 'p_c2_5', at: now() });
 
+// 通行證是兩份文件：sessions/{uid}（本人讀得到）和 sessions/{uid}/secret/code（代碼存根，誰都讀不到）。
+// 上面兩個函式為了好寫，把代碼和通行證內容放在同一個物件裡；這裡拆成兩份。
+const secretOf = (db, uid) => db.doc('sessions/' + uid + '/secret/code');
+/** 把兩份都刪掉 */
+function quit(db, uid) {
+  const b = db.batch();
+  b.delete(db.doc('sessions/' + uid));
+  b.delete(secretOf(db, uid));
+  return b.commit();
+}
+/** 只做「一起建立」這一步 */
+function issue(db, uid, { code, ...sess }) {
+  const b = db.batch();
+  b.set(db.doc('sessions/' + uid), sess);
+  b.set(secretOf(db, uid), { code });
+  return b.commit();
+}
+/** 和網頁的 join 一樣：先把舊的交出去，再一起建立 */
+async function enter(db, uid, data) {
+  // 這一步本人一定做得到。被拒絕的話丟一個不一樣的錯誤，免得 assertFails(enter(…)) 因為別的原因而通過
+  try { await quit(db, uid); } catch (e) { throw new Error('交出舊通行證這一步就被拒絕了（測試寫錯了？）：' + e.message); }
+  return issue(db, uid, data);
+}
+
 async function joinClass(uid) {
   const db = anon(uid);
-  await assertSucceeds(db.doc('sessions/' + uid).set(classSession(uid)));
+  await assertSucceeds(enter(db, uid, classSession(uid)));
   return db;
 }
 async function joinPerson(uid) {
   const db = anon(uid);
-  await assertSucceeds(db.doc('sessions/' + uid).set(personSession()));
+  await assertSucceeds(enter(db, uid, personSession()));
   return db;
 }
 
@@ -243,32 +267,93 @@ test('代碼：登入後知道代碼才查得到，不能列出', async () => {
 test('通行證：內容要和代碼文件一致才建得起來', async () => {
   const db = anon('A1');
   const good = classSession('A1');
-  await assertFails(db.doc('sessions/A1').set({ ...good, code: 'NOPE99' }));               // 代碼不存在
-  await assertFails(db.doc('sessions/A1').set({ ...good, classId: 'c2' }));                // 換成別班
-  await assertFails(db.doc('sessions/A1').set({ ...good, cls: '資一乙' }));
-  await assertFails(db.doc('sessions/A1').set({ ...good, kind: 'person' }));
-  await assertFails(db.doc('sessions/A1').set({ ...good, seat: 5 }));
-  await assertFails(db.doc('sessions/A1').set({ ...good, key: 'u_A2_c1' }));                  // 冒用別人的 key
-  await assertFails(db.doc('sessions/A1').set({ ...good, key: 'p_ABC234' }));
-  await assertFails(db.doc('sessions/A1').set({ ...good, extra: 1 }));
-  await assertFails(db.doc('sessions/A1').set({ ...good, at: new Date(2020, 0, 1) }));
-  await assertFails(db.doc('sessions/A2').set(classSession('A2')));                        // 寫到別人的位置
-  await assertFails(db.doc('sessions/A1').set({ ...good, code: 'abc/234' }));
-  await assertSucceeds(db.doc('sessions/A1').set(good));
-  await assertSucceeds(db.doc('sessions/A1').get());
+  await assertFails(enter(db, 'A1', { ...good, code: 'NOPE99' }));               // 代碼不存在
+  await assertFails(enter(db, 'A1', { ...good, classId: 'c2' }));                // 換成別班
+  await assertFails(enter(db, 'A1', { ...good, cls: '資一乙' }));
+  await assertFails(enter(db, 'A1', { ...good, kind: 'person' }));
+  await assertFails(enter(db, 'A1', { ...good, seat: 5 }));
+  await assertFails(enter(db, 'A1', { ...good, key: 'u_A2_c1' }));                  // 冒用別人的 key
+  await assertFails(enter(db, 'A1', { ...good, key: 'p_ABC234' }));
+  await assertFails(enter(db, 'A1', { ...good, extra: 1 }));
+  await assertFails(enter(db, 'A1', { ...good, at: new Date(2020, 0, 1) }));
+  await assertFails(issue(db, 'A2', classSession('A2')));                        // 寫到別人的位置
+  await assertFails(quit(db, 'A2'));
+  await assertFails(enter(db, 'A1', { ...good, code: 'abc/234' }));
+  await assertSucceeds(enter(db, 'A1', good));
+  const mine = await assertSucceeds(db.doc('sessions/A1').get());
+  assert.deepEqual(Object.keys(mine.data()).sort(), ['at', 'classId', 'cls', 'key', 'kind', 'seat'], '通行證裡沒有代碼');
   await assertFails(anon('A2').doc('sessions/A1').get());
   await assertFails(visitor.doc('sessions/A1').get());
 });
 
+test('通行證：代碼寫進存根之後，本人、別人、老師都讀不回來', async () => {
+  const a = await joinPerson('P1');
+  for (const db of [a, anon('P2'), visitor, staff, coTeacher, owner]) {
+    await assertFails(secretOf(db, 'P1').get());
+    await assertFails(db.collection('sessions/P1/secret').get());
+    await assertFails(db.collectionGroup('secret').get());
+  }
+  // 代碼也不能塞回通行證裡（多一個欄位就建不起來）
+  await assertSucceeds(quit(a, 'P1'));
+  const { code, ...sess } = personSession();
+  const both = a.batch();
+  both.set(a.doc('sessions/P1'), { ...sess, code });
+  both.set(secretOf(a, 'P1'), { code });
+  await assertFails(both.commit());
+});
+
+test('通行證：兩份要一起建立，建立之後都不能改', async () => {
+  const db = anon('A1');
+  const { code, ...sess } = classSession('A1');
+  // 只建其中一份
+  await assertFails(db.doc('sessions/A1').set(sess));
+  await assertFails(db.doc('sessions/A1').set({ ...sess, code }));               // 舊格式（代碼放在通行證裡）
+  await assertFails(secretOf(db, 'A1').set({ code }));
+  // 存根的格式
+  const withSecret = (data, name = 'code') => {
+    const b = db.batch();
+    b.set(db.doc('sessions/A1'), sess);
+    b.set(db.doc('sessions/A1/secret/' + name), data);
+    return b.commit();
+  };
+  await assertFails(withSecret({ code, extra: 1 }));
+  await assertFails(withSecret({}));
+  await assertFails(withSecret({ code }, 'other'));                              // 存根只能叫 code
+  await assertFails(withSecret({ code: 'PERS0005' }));                           // 存根的代碼和通行證內容對不上
+  await assertSucceeds(withSecret({ code }));
+  await assertSucceeds(db.doc('classes/c1').get());
+  // 建立之後：不能改時間、不能整份重寫、不能換存根
+  await assertFails(db.doc('sessions/A1').update({ at: now() }));
+  await assertFails(db.doc('sessions/A1').set({ ...sess, at: now() }));
+  await assertFails(secretOf(db, 'A1').set({ code }));
+  await assertFails(secretOf(db, 'A1').update({ code: 'PERS0005' }));
+  await assertFails(issue(db, 'A1', classSession('A1')));                        // 沒先交出舊的，不能直接再建
+  // 別人不能動、也不能幫忙建
+  const other = anon('A2');
+  await assertFails(secretOf(other, 'A1').delete());
+  await assertFails(issue(other, 'A1', classSession('A1')));
+  // 只刪存根：通行證立刻失效，也補不回去；只能整組重來
+  await assertSucceeds(secretOf(db, 'A1').delete());
+  await assertFails(db.doc('classes/c1').get());
+  await assertFails(secretOf(db, 'A1').set({ code }));
+  await assertFails(issue(db, 'A1', classSession('A1')));
+  await assertSucceeds(enter(db, 'A1', classSession('A1')));
+  await assertSucceeds(db.doc('classes/c1').get());
+  // 只刪通行證、存根還在：也要整組重來
+  await assertSucceeds(db.doc('sessions/A1').delete());
+  await assertFails(issue(db, 'A1', classSession('A1')));
+  await assertSucceeds(enter(db, 'A1', classSession('A1')));
+});
+
 test('通行證：每人一組的代碼，身分是「班級＋座號」；可以換成另一個代碼', async () => {
   const db = anon('A1');
-  await assertFails(db.doc('sessions/A1').set({ ...personSession(), key: 'u_A1_c1' }));
-  await assertFails(db.doc('sessions/A1').set({ ...personSession(), key: 'p_PERS0005' }));
-  await assertFails(db.doc('sessions/A1').set({ ...personSession(), key: 'p_c2_6' }));     // 冒用別的座號
-  await assertFails(db.doc('sessions/A1').set({ ...personSession(), key: 'p_c1_5' }));     // 冒用別班
-  await assertFails(db.doc('sessions/A1').set({ ...personSession(), seat: 6 }));
-  await assertSucceeds(db.doc('sessions/A1').set(personSession()));
-  await assertSucceeds(db.doc('sessions/A1').set(classSession('A1')));       // 改用班級代碼
+  await assertFails(enter(db, 'A1', { ...personSession(), key: 'u_A1_c1' }));
+  await assertFails(enter(db, 'A1', { ...personSession(), key: 'p_PERS0005' }));
+  await assertFails(enter(db, 'A1', { ...personSession(), key: 'p_c2_6' }));     // 冒用別的座號
+  await assertFails(enter(db, 'A1', { ...personSession(), key: 'p_c1_5' }));     // 冒用別班
+  await assertFails(enter(db, 'A1', { ...personSession(), seat: 6 }));
+  await assertSucceeds(enter(db, 'A1', personSession()));
+  await assertSucceeds(enter(db, 'A1', classSession('A1')));       // 改用班級代碼
   await assertSucceeds(db.doc('sessions/A1').delete());
 });
 
@@ -384,10 +469,16 @@ test('老師重設某位學生的代碼：舊代碼什麼都做不了，新代�
   await assertFails(old.doc('submissions/p_c2_5_0/chunks/1').set({ data: bytes(10) }));
   await assertFails(old.doc('votes/p_c2_5').get());
   await assertFails(old.doc('votes/p_c2_5').set(pick(['002'])));
-  await assertFails(old.doc('sessions/P1').set(personSession()));                          // 舊代碼換不到通行證
+  // 手上有另一個還有效的代碼（例如同學的 6 號）也沒用：存根不能換，原本的 5 號身分救不回來
+  await assertSucceeds(owner.doc('codes/SEAT0006').set({ classId: 'c2', cls: '資一乙', kind: 'person', seat: 6 }));
+  await assertFails(secretOf(old, 'P1').set({ code: 'SEAT0006' }));
+  await assertFails(secretOf(old, 'P1').update({ code: 'SEAT0006' }));
+  await assertFails(enter(old, 'P1', personSession('SEAT0006')));                           // 6 號的代碼配 5 號的身分
+  await assertFails(old.doc('submissions/p_c2_5_0').get());
+  await assertFails(enter(old, 'P1', personSession()));                          // 舊代碼換不到通行證
   // 用新代碼進來（換了一台裝置）：同一份作品、同一張票，不會多一張
   const fresh = anon('P9');
-  await assertSucceeds(fresh.doc('sessions/P9').set(personSession('NEWC0005')));
+  await assertSucceeds(enter(fresh, 'P9', personSession('NEWC0005')));
   const mine = await assertSucceeds(fresh.collection('submissions').where('key', '==', 'p_c2_5').get());
   assert.equal(mine.size, 1);
   await assertSucceeds(fresh.doc('submissions/p_c2_5_0/chunks/0').get());
@@ -480,11 +571,11 @@ test('老師重設代碼後，舊通行證立刻失效', async () => {
   await assertFails(a.doc('submissions/u_A1_c1_0/chunks/0').set({ data: bytes(10) }));
   await assertFails(a.doc('submissions/u_A1_c1_0').update({ status: 'pending', updated: now() }));
   await assertFails(a.doc('classes/c1').get());
-  await assertFails(a.doc('sessions/A1').set(classSession('A1')));                         // 舊代碼不能再換通行證
+  await assertFails(enter(a, 'A1', classSession('A1')));                         // 舊代碼不能再換通行證
   await assertFails(a.doc('submissions/u_A1_c1_0').get());                                    // 通行證失效期間連自己的也讀不到
   // 同一個瀏覽器輸入新代碼之後，之前交的作品還在
   await assertSucceeds(owner.doc('codes/NEW234').set({ classId: 'c1', cls: '資一甲', kind: 'class', seat: 0 }));
-  await assertSucceeds(a.doc('sessions/A1').set({ ...classSession('A1'), code: 'NEW234' }));
+  await assertSucceeds(enter(a, 'A1', { ...classSession('A1'), code: 'NEW234' }));
   await assertSucceeds(a.doc('submissions/u_A1_c1_0').get());
 });
 
@@ -505,12 +596,16 @@ test('通行證 12 小時後失效：要重新輸入代碼，之前交的作品�
   await assertFails(a.doc('votes/u_A1_c1').get());
   await assertFails(a.doc('votes/u_A1_c1').set(ballot({ games: ['003'] })));
   await assertFails(a.doc('classes/c1').get());
+  // 過期的通行證不能自己把時間改新（要重新輸入代碼）
+  await assertFails(a.doc('sessions/A1').update({ at: now() }));
+  await assertFails(a.doc('sessions/A1').set({ classId: 'c1', cls: '資一甲', kind: 'class', seat: 0, key: 'u_A1_c1', at: now() }));
+  await assertFails(a.doc('classes/c1').get());
   // 快到期但還沒到：仍然有效
   await age(11);
   await assertSucceeds(a.doc('submissions/u_A1_c1_0').get());
   // 過期後重新輸入代碼：同一個瀏覽器、同一個班，作品和票都還在
   await age(13);
-  await assertSucceeds(a.doc('sessions/A1').set(classSession('A1')));
+  await assertSucceeds(enter(a, 'A1', classSession('A1')));
   await assertSucceeds(a.doc('submissions/u_A1_c1_0').get());
   await assertSucceeds(a.doc('votes/u_A1_c1').get());
 });
@@ -532,9 +627,9 @@ test('同一台電腦換別班的人來用：看不到、也動不了前一個�
   const before = (await owner.doc('submissions/u_PC1_c1_0').get()).data();
   // 下一節課，丙班的學生坐到同一台，輸入丙班的代碼
   const c3 = { code: 'CCC234', classId: 'c3', cls: '資一丙', kind: 'class', seat: 0, at: now() };
-  await assertFails(pc.doc('sessions/PC1').set({ ...c3, key: 'u_PC1_c1' }));               // 不能沿用甲班的身分
-  await assertFails(pc.doc('sessions/PC1').set({ ...c3, key: 'u_PC1' }));                  // 不帶班級的舊格式也不行
-  await assertSucceeds(pc.doc('sessions/PC1').set({ ...c3, key: 'u_PC1_c3' }));
+  await assertFails(enter(pc, 'PC1', { ...c3, key: 'u_PC1_c1' }));               // 不能沿用甲班的身分
+  await assertFails(enter(pc, 'PC1', { ...c3, key: 'u_PC1' }));                  // 不帶班級的舊格式也不行
+  await assertSucceeds(enter(pc, 'PC1', { ...c3, key: 'u_PC1_c3' }));
   await assertFails(pc.doc('submissions/u_PC1_c1_0').get());
   await assertFails(pc.collection('submissions').where('key', '==', 'u_PC1_c1').get());
   await assertFails(pc.doc('submissions/u_PC1_c1_0/chunks/0').get());
@@ -757,7 +852,7 @@ test('收件計數：格式不對就擋下；明確寫數字也可以，但只�
   await assertSucceeds(withQuota((id) => ({ n: 2, last: id }), 1));
   // 文件編號裡有規定以外的字元（正常登入拿到的編號不會有）就交不了
   const odd = anon('A-1');
-  await assertSucceeds(odd.doc('sessions/A-1').set(classSession('A-1')));
+  await assertSucceeds(enter(odd, 'A-1', classSession('A-1')));
   await assertFails(createSub(odd, 'A-1', 0));
 });
 
@@ -815,11 +910,11 @@ test('通行證：代碼格式不對的，就算資料庫裡真的有這份代�
   const fine = ['ABCD', 'A'.repeat(16)];
   await admin(async (db) => { for (const c of odd.concat(fine)) await db.doc('codes/' + c).set(data); });
   const db = anon('A1');
-  for (const code of odd) await assertFails(db.doc('sessions/A1').set({ ...classSession('A1'), code }));
+  for (const code of odd) await assertFails(enter(db, 'A1', { ...classSession('A1'), code }));
   for (const code of [123, null, true, ['ABC234'], { code: 'ABC234' }]) {
-    await assertFails(db.doc('sessions/A1').set({ ...classSession('A1'), code }));
+    await assertFails(enter(db, 'A1', { ...classSession('A1'), code }));
   }
-  for (const code of fine) await assertSucceeds(db.doc('sessions/A1').set({ ...classSession('A1'), code }));
+  for (const code of fine) await assertSucceeds(enter(db, 'A1', { ...classSession('A1'), code }));
 });
 
 test('通行證：不能刪別人的、不能列出；老師可以收回學生的', async () => {
@@ -865,9 +960,10 @@ test('待審中可以重交，但內容一換版次一定加一（老師頁靠�
   await assertFails(c0.set({ data: bytes(20) }));
   await assertFails(d.set({ ...snap, status: 'uploading', updated: now() }));
   // 夾在同一次寫入裡也不行
+  await openVoting();
   const withVote = a.batch();
   withVote.set(c0, { data: bytes(20) });
-  withVote.set(a.doc('sessions/A1'), classSession('A1'));                                   // 一筆本來就合法的寫入
+  withVote.set(a.doc('votes/u_A1_c1'), ballot());                                           // 一筆本來就合法的寫入
   await assertFails(withVote.commit());
   const sameRev = a.batch();
   sameRev.set(d, { ...snap, status: 'uploading', updated: now() });
@@ -887,11 +983,11 @@ test('換到別班之後，原班還在上傳中的作品不能繼續傳或送�
   const pc = await joinClass('PC1');
   await assertSucceeds(createSub(pc, 'PC1', 0));                                           // 上傳中
   const d = pc.doc('submissions/u_PC1_c1_0');
-  await assertSucceeds(pc.doc('sessions/PC1').set(c3Session('PC1')));
+  await assertSucceeds(enter(pc, 'PC1', c3Session('PC1')));
   await assertFails(d.collection('chunks').doc('0').set({ data: bytes(10) }));
   await assertFails(d.collection('chunks').get());
   await assertFails(d.update({ status: 'pending', updated: now() }));
-  await assertSucceeds(pc.doc('sessions/PC1').set(classSession('PC1')));
+  await assertSucceeds(enter(pc, 'PC1', classSession('PC1')));
   await assertSucceeds(d.collection('chunks').doc('0').set({ data: bytes(10) }));
   await assertSucceeds(d.update({ status: 'pending', updated: now() }));
 });
@@ -902,7 +998,7 @@ test('每人一組的代碼換成班級代碼後：原本那個座號的作品�
   const base = { key: 'p_c2_5', classId: 'c2', cls: '資一乙', seat: 5 };
   await assertSucceeds(createSub(p, 'P1', 0, base));
   await assertSucceeds(p.doc('votes/p_c2_5').set(ballot({ classId: 'c2' })));
-  await assertSucceeds(p.doc('sessions/P1').set(classSession('P1')));                       // 改輸入甲班的班級代碼
+  await assertSucceeds(enter(p, 'P1', classSession('P1')));                       // 改輸入甲班的班級代碼
   await assertFails(p.doc('submissions/p_c2_5_0').get());
   await assertFails(p.collection('submissions').where('key', '==', 'p_c2_5').get());
   await assertFails(p.doc('submissions/p_c2_5_0/chunks/0').set({ data: bytes(10) }));
@@ -910,7 +1006,7 @@ test('每人一組的代碼換成班級代碼後：原本那個座號的作品�
   await assertFails(p.doc('votes/p_c2_5').get());
   await assertFails(p.doc('votes/p_c2_5').set(ballot({ classId: 'c2', games: ['003'] })));
   await assertFails(p.doc('votes/p_c2_5').set(ballot({ games: ['003'] })));
-  await assertSucceeds(p.doc('sessions/P1').set(personSession()));
+  await assertSucceeds(enter(p, 'P1', personSession()));
   await assertSucceeds(p.doc('submissions/p_c2_5_0').get());
   assert.deepEqual((await assertSucceeds(p.doc('votes/p_c2_5').get())).data().games, ['001', '002']);
 });

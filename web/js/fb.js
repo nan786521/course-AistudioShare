@@ -196,7 +196,24 @@
   /** 通行證的有效時間，和 firestore.rules 裡的數字是一對 */
   var SESSION_MS = 12 * 60 * 60 * 1000;
 
-  /** 目前的通行證；沒有、過期了、或代碼已被老師重設，就回傳 null */
+  // 交作品頁會把座號、姓名記在這台裝置（見 submit.js）。離開、或通行證失效時要一起清掉，下一個人才不會看到
+  function forgetMe() {
+    try { localStorage.removeItem('arcade:me'); } catch (e) {}
+  }
+
+  /** 把通行證和代碼存根都刪掉（兩份是一對，見 firestore.rules 的說明） */
+  async function dropSession(uid) {
+    var ref = db.doc('sessions/' + uid);
+    var batch = db.batch();
+    batch.delete(ref);
+    batch.delete(ref.collection('secret').doc('code'));
+    await batch.commit();
+  }
+
+  /**
+   * 目前的通行證；沒有、過期了、或代碼已被老師重設，就回傳 null。
+   * 過期或失效的會順手清掉：留在這台電腦上的身分，不該給下一個坐到這裡的人接著用。
+   */
   async function getSession() {
     var u = await currentUser();
     if (!u) return null;
@@ -204,9 +221,25 @@
     if (!s.exists) return null;
     var d = s.data();
     var at = d.at && d.at.toMillis ? d.at.toMillis() : 0;
-    if (Date.now() - at > SESSION_MS) return null;
-    var c = await db.doc('codes/' + d.code).get();
-    return c.exists ? d : null;
+    var live = Date.now() - at <= SESSION_MS;
+    if (live) {
+      // 代碼有沒有被老師重設，這裡沒辦法直接查（代碼不放在網頁讀得到的地方）。
+      // 改成讀自己的班級：通行證有效才讀得到，被拒絕就是失效了
+      try {
+        await db.doc('classes/' + d.classId).get();
+      } catch (e) {
+        if (!e || e.code !== 'permission-denied') throw e;
+        live = false;
+      }
+    }
+    if (live) return d;
+    forgetMe();
+    try {
+      // 每人一組：身分跟著代碼走，匿名身分留著沒有用，整個丟掉。
+      // 全班共用：身分是「這個瀏覽器＋這個班」，匿名身分要留著，同一個人重新輸入代碼才找得回自己交的作品
+      if (d.kind === 'person') await leave(); else await dropSession(u.uid);
+    } catch (e) { /* 清不掉也沒關係：失效的通行證本來就什麼都做不了 */ }
+    return null;
   }
 
   /** 用代碼換通行證 */
@@ -218,13 +251,20 @@
     if (!c.exists) throw userError('找不到這個代碼。請再確認一次，或問老師代碼是不是換過了。');
     var d = c.data();
     var sess = {
-      code: code, classId: d.classId, cls: d.cls, kind: d.kind, seat: d.seat,
+      classId: d.classId, cls: d.cls, kind: d.kind, seat: d.seat,
       // 每人一組：身分是「班級＋座號」，不跟著代碼走，老師重設代碼後還是同一個人。
       // 全班共用：身分是「這個瀏覽器＋這個班」，同一台電腦換別班的人來用，互相看不到
       key: d.kind === 'person' ? 'p_' + d.classId + '_' + d.seat : 'u_' + u.uid + '_' + d.classId,
       at: FV.serverTimestamp()
     };
-    await db.doc('sessions/' + u.uid).set(sess);
+    // 通行證建立之後不能改，所以先把舊的交出去，再把通行證和代碼存根一起建立。
+    // 代碼只在這裡寫進存根，之後這個網頁（和任何人）都讀不回來
+    await dropSession(u.uid);
+    var ref = db.doc('sessions/' + u.uid);
+    var batch = db.batch();
+    batch.set(ref, sess);
+    batch.set(ref.collection('secret').doc('code'), { code: code });
+    await batch.commit();
     return sess;
   }
 
@@ -234,9 +274,10 @@
    * （老師如果在同一個瀏覽器試用學生的流程，不會因此被登出。）
    */
   async function leave() {
+    forgetMe();
     var u = await currentUser();
     if (!u) return;
-    try { await db.doc('sessions/' + u.uid).delete(); } catch (e) { /* 已經沒有了也算離開 */ }
+    try { await dropSession(u.uid); } catch (e) { /* 已經沒有了也算離開 */ }
     if (u.isAnonymous) await auth.signOut();
   }
 
@@ -275,7 +316,7 @@
     currentUser: currentUser, ensureUser: ensureUser,
     pack: pack, unpack: unpack, loadPublished: loadPublished, loadSubmission: loadSubmission,
     readFile: readFile, inspectFile: inspectFile, range: range, trial: trial, vet: vet,
-    getSession: getSession, join: join, leave: leave, readSite: readSite,
+    getSession: getSession, join: join, leave: leave, forgetMe: forgetMe, readSite: readSite,
     $: $, el: el, toast: toast, now: now
   };
 })();

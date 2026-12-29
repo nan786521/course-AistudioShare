@@ -4,7 +4,7 @@ rules_version = '2';
 //
 // 原則：沒有明確允許的一律拒絕。
 //   老師 ＝ 學校 Google 帳號，而且是認領者（config/owner）或在 teachers 名單內。
-//   學生 ＝ 匿名登入後，用老師發的代碼換到一張「通行證」（sessions/{uid}）。
+//   學生 ＝ 匿名登入後，用老師發的代碼換到一張「通行證」（sessions/{uid}，加上一份誰都讀不到的代碼存根）。
 //   訪客 ＝ 什麼都沒有，只能讀公開清單與已上架的遊戲內容。
 //
 // 這份規則是唯一的把關處，網頁上的檢查只是為了好用，不能當作保護。
@@ -43,12 +43,18 @@ service cloud.firestore {
       return get(/databases/$(database)/documents/sessions/$(request.auth.uid)).data;
     }
 
+    // 換通行證時用的代碼。另外放在一份誰都讀不到的存根裡（見下面 sessions 的說明），只有這裡的規則用得到
+    function sessionCode() {
+      return get(/databases/$(database)/documents/sessions/$(request.auth.uid)/secret/code).data.code;
+    }
+
     // 通行證還有效：是 12 小時內換到的，而且當初用的代碼沒有被老師重設或刪除。
     // 有期限是因為電腦教室的電腦是共用的：隔天坐到同一台的人，要自己輸入代碼才能用
     function sessionLive() {
       return hasSession()
         && session().at > request.time - duration.value(12, 'h')
-        && exists(/databases/$(database)/documents/codes/$(session().code));
+        && exists(/databases/$(database)/documents/sessions/$(request.auth.uid)/secret/code)
+        && exists(/databases/$(database)/documents/codes/$(sessionCode()));
     }
 
     function classData(classId) {
@@ -119,12 +125,19 @@ service cloud.firestore {
     // 兩種都帶著班級，所以同一台電腦換別班的人來用，看不到也動不了前一個人的作品和票。
     // 每人一組的 key 不跟著代碼走，所以老師重設代碼後，學生用新代碼進來還是同一個人
     // （之前交的作品、投的票都還在）；拿舊代碼的人則因為代碼已不存在而什麼都做不了。
-    function validSession(d) {
-      let c = get(/databases/$(database)/documents/codes/$(d.code)).data;
-      return d.keys().hasOnly(['code', 'classId', 'cls', 'kind', 'seat', 'key', 'at'])
-        && d.keys().hasAll(['code', 'classId', 'cls', 'kind', 'seat', 'key', 'at'])
-        && d.code is string && d.code.matches('[A-Z0-9]{4,16}')
-        && d.classId == c.classId && d.cls == c.cls && d.kind == c.kind && d.seat == c.seat
+    //
+    // 代碼本身不放在通行證裡，另外放在 sessions/{uid}/secret/code 這份「存根」：只能寫進去，誰都讀不回來。
+    // 電腦教室的電腦是共用的，通行證本人讀得到；代碼如果放在裡面，下一個坐到這台的人就能把上一個人的代碼抄走。
+    // 兩份一定要在同一次寫入裡一起建立，建立之後都不能改：
+    //   ・不能改通行證 → 過期了不能自己把時間改新，要重新輸入代碼
+    //   ・不能換存根   → 代碼被老師重設之後，不能換上另一個還有效的代碼繼續用原本的身分
+    // 要換代碼或重新輸入：先把兩份都刪掉，再一起建立（網頁的 join 就是這樣做）。
+    function validSession(d, code) {
+      let c = get(/databases/$(database)/documents/codes/$(code)).data;
+      return d.keys().hasOnly(['classId', 'cls', 'kind', 'seat', 'key', 'at'])
+        && d.keys().hasAll(['classId', 'cls', 'kind', 'seat', 'key', 'at'])
+        && d.classId == c.classId && d.cls == c.cls && d.kind == c.kind
+        && d.seat is int && d.seat == c.seat
         && ((c.kind == 'person' && d.key == 'p_' + c.classId + '_' + string(c.seat))
             || (c.kind == 'class' && d.key == 'u_' + request.auth.uid + '_' + c.classId))
         && d.at == request.time;
@@ -132,8 +145,25 @@ service cloud.firestore {
 
     match /sessions/{uid} {
       allow get: if signedIn() && request.auth.uid == uid;
-      allow create, update: if signedIn() && request.auth.uid == uid && validSession(request.resource.data);
+      allow create: if signedIn() && request.auth.uid == uid
+        && !exists(/databases/$(database)/documents/sessions/$(uid)/secret/code)
+        && existsAfter(/databases/$(database)/documents/sessions/$(uid)/secret/code)
+        && validSession(request.resource.data, getAfter(/databases/$(database)/documents/sessions/$(uid)/secret/code).data.code);
+      allow update: if false;
       allow delete: if (signedIn() && request.auth.uid == uid) || isTeacher();
+
+      match /secret/{name} {
+        allow get, list: if false;
+        allow create: if signedIn() && request.auth.uid == uid
+          && name == 'code'
+          && request.resource.data.keys().hasOnly(['code'])
+          && request.resource.data.code is string
+          && request.resource.data.code.matches('[A-Z0-9]{4,16}')
+          && !exists(/databases/$(database)/documents/sessions/$(uid))
+          && existsAfter(/databases/$(database)/documents/sessions/$(uid));
+        allow update: if false;
+        allow delete: if (signedIn() && request.auth.uid == uid) || isTeacher();
+      }
     }
 
     // 每班的收件計數。學生新增作品時必須在同一次寫入把它加一，超過上限就不能再交，
@@ -142,6 +172,7 @@ service cloud.firestore {
       allow read, write: if isTeacher();
       allow update: if sessionLive() && session().classId == classId
         && request.resource.data.keys().hasOnly(['n', 'last'])
+        && request.resource.data.n is int
         && request.resource.data.n == resource.data.n + 1
         && request.resource.data.n <= classData(classId).cap
         && request.resource.data.last is string
